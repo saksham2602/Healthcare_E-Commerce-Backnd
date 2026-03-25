@@ -1,0 +1,207 @@
+generator client {
+	provider = "prisma-client-js"
+}
+
+datasource db {
+	provider = "postgresql"
+	url      = env("DATABASE_URL")
+}
+
+enum Role {
+	USER
+	ADMIN
+}
+
+enum OrderStatus {
+	PENDING
+	SHIPPED
+	DELIVERED
+	CANCELLED
+}
+
+enum PaymentStatus {
+	PENDING
+	AUTHORIZED
+	PAID
+	FAILED
+	REFUNDED
+}
+
+model User {
+	id              String         @id @default(cuid())
+	email           String         @unique
+	passwordHash    String
+	fullName        String
+	phone           String?
+	role            Role           @default(USER)
+	isActive        Boolean        @default(true)
+	createdAt       DateTime       @default(now())
+	updatedAt       DateTime       @updatedAt
+	addresses       Address[]
+	reviews         Review[]
+	cart            Cart?
+	orders          Order[]
+	refreshTokens   RefreshToken[]
+	paymentAttempts Payment[]
+
+	@@index([role])
+	@@index([createdAt])
+}
+
+model Address {
+	id          String   @id @default(cuid())
+	userId      String
+	label       String
+	line1       String
+	line2       String?
+	city        String
+	state       String
+	postalCode  String
+	country     String
+	isDefault   Boolean  @default(false)
+	createdAt   DateTime @default(now())
+	updatedAt   DateTime @updatedAt
+	user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+	orderUsages Order[]
+
+	@@index([userId])
+	@@index([city, state])
+}
+
+model Product {
+	id            String      @id @default(cuid())
+	title         String
+	slug          String      @unique
+	description   String
+	price         Decimal     @db.Decimal(10, 2)
+	discount      Decimal     @default(0) @db.Decimal(5, 2)
+	images        String[]
+	category      String
+	stock         Int
+	averageRating Decimal     @default(0) @db.Decimal(3, 2)
+	ratingsCount  Int         @default(0)
+	isPublished   Boolean     @default(true)
+	createdAt     DateTime    @default(now())
+	updatedAt     DateTime    @updatedAt
+	reviews       Review[]
+	cartItems     CartItem[]
+	orderItems    OrderItem[]
+
+	@@index([category])
+	@@index([price])
+	@@index([title])
+	@@index([isPublished, createdAt])
+}
+
+model Review {
+	id        String   @id @default(cuid())
+	userId    String
+	productId String
+	rating    Int
+	title     String?
+	comment   String
+	createdAt DateTime @default(now())
+	updatedAt DateTime @updatedAt
+	user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+	product   Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+
+	@@unique([userId, productId])
+	@@index([productId, createdAt])
+}
+
+model Cart {
+	id        String     @id @default(cuid())
+	userId    String     @unique
+	createdAt DateTime   @default(now())
+	updatedAt DateTime   @updatedAt
+	user      User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+	items     CartItem[]
+}
+
+model CartItem {
+	id        String   @id @default(cuid())
+	cartId    String
+	productId String
+	quantity  Int
+	createdAt DateTime @default(now())
+	updatedAt DateTime @updatedAt
+	cart      Cart     @relation(fields: [cartId], references: [id], onDelete: Cascade)
+	product   Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+	@@unique([cartId, productId])
+	@@index([productId])
+}
+
+model Order {
+	id              String       @id @default(cuid())
+	orderNumber     String       @unique
+	userId          String
+	shippingAddress String?
+	addressId       String?
+	status          OrderStatus  @default(PENDING)
+	subtotal        Decimal      @db.Decimal(10, 2)
+	discount        Decimal      @default(0) @db.Decimal(10, 2)
+	shippingFee     Decimal      @default(0) @db.Decimal(10, 2)
+	total           Decimal      @db.Decimal(10, 2)
+	timeline        Json
+	createdAt       DateTime     @default(now())
+	updatedAt       DateTime     @updatedAt
+	user            User         @relation(fields: [userId], references: [id], onDelete: Restrict)
+	address         Address?     @relation(fields: [addressId], references: [id], onDelete: SetNull)
+	items           OrderItem[]
+	payments        Payment[]
+
+	@@index([userId, createdAt])
+	@@index([status])
+}
+
+model OrderItem {
+	id             String   @id @default(cuid())
+	orderId        String
+	productId      String
+	quantity       Int
+	unitPrice      Decimal  @db.Decimal(10, 2)
+	unitDiscount   Decimal  @default(0) @db.Decimal(5, 2)
+	effectivePrice Decimal  @db.Decimal(10, 2)
+	createdAt      DateTime @default(now())
+	order          Order    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+	product        Product  @relation(fields: [productId], references: [id], onDelete: Restrict)
+
+	@@index([orderId])
+	@@index([productId])
+}
+
+model Payment {
+	id              String        @id @default(cuid())
+	userId          String
+	orderId         String
+	provider        String
+	providerRef     String?
+	amount          Decimal       @db.Decimal(10, 2)
+	currency        String        @default("INR")
+	status          PaymentStatus @default(PENDING)
+	failureReason   String?
+	metadata        Json?
+	createdAt       DateTime      @default(now())
+	updatedAt       DateTime      @updatedAt
+	user            User          @relation(fields: [userId], references: [id], onDelete: Restrict)
+	order           Order         @relation(fields: [orderId], references: [id], onDelete: Restrict)
+
+	@@index([userId, createdAt])
+	@@index([orderId])
+	@@index([status])
+}
+
+model RefreshToken {
+	id         String   @id @default(cuid())
+	userId     String
+	tokenHash  String
+	userAgent  String?
+	ipAddress  String?
+	expiresAt  DateTime
+	revokedAt  DateTime?
+	createdAt  DateTime @default(now())
+	user       User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+	@@index([userId, expiresAt])
+}

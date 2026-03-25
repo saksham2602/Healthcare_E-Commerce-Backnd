@@ -1,0 +1,253 @@
+PRAKRITIFY BACKEND - BEGINNER GUIDE
+===================================
+
+Goal of this document
+---------------------
+This guide explains what is already implemented in the backend and what each part does,
+in simple language for beginners.
+
+
+1) What this backend is
+-----------------------
+This is a NestJS REST API for an ecommerce app.
+It handles:
+- user authentication
+- product catalog
+- cart
+- orders
+- payments (mock flow)
+- product reviews
+
+Main stack used:
+- NestJS (framework)
+- Prisma + PostgreSQL (database access)
+- JWT (auth tokens)
+- Redis cache (faster reads)
+- Swagger docs (/docs)
+
+
+2) How requests flow through the app
+------------------------------------
+Typical flow for a request:
+1. Request reaches controller route.
+2. Guards check access (JWT and role if required).
+3. DTO validation checks input structure and types.
+4. Service runs business logic.
+5. Prisma reads/writes database.
+6. Response interceptor wraps success output as:
+   { success: true, data: ... }
+7. If an error occurs, global exception filter returns a standard error shape.
+
+Global settings already enabled:
+- security headers via helmet
+- cookie parsing
+- CORS enabled with credentials
+- URI versioning (/api/v1/...)
+- throttling (rate limiting)
+- Redis cache module
+- Winston logging to console
+
+
+3) Project structure (high-level)
+---------------------------------
+src/
+- main.ts                  -> app bootstrap and global middleware/pipes/docs
+- app.module.ts            -> root module where all feature modules are wired
+- database/
+  - prisma.service.ts      -> Prisma client lifecycle connection hooks
+- common/
+  - decorators/            -> helper decorators (@Public, @Roles, @CurrentUser)
+  - guards/                -> JWT auth guard and role guard
+  - filters/               -> global exception formatting
+  - interceptors/          -> response wrapper
+  - logger/                -> winston logger configuration
+- auth/                    -> register/login/refresh/logout
+- users/                   -> profile and address management
+- products/                -> catalog listing + admin CRUD
+- cart/                    -> cart operations
+- orders/                  -> create orders from cart + status updates
+- payments/                -> payment records (mock simulation)
+- reviews/                 -> create/update/delete/list reviews
+
+prisma/
+- schema.prisma            -> all DB models and relations
+- migrations/              -> database migration history
+
+
+4) Implemented modules and what each one does
+---------------------------------------------
+
+4.1 Auth module
+- Purpose: Login system with access token + refresh token rotation.
+- Implemented endpoints:
+  - POST /api/v1/auth/register
+  - POST /api/v1/auth/login
+  - POST /api/v1/auth/refresh
+  - POST /api/v1/auth/logout
+- Key behavior:
+  - Password is hashed using bcrypt.
+  - Access token is short-lived (default 15m).
+  - Refresh token is longer-lived (default 7d).
+  - Refresh token hash is stored in DB in RefreshToken table.
+  - Refresh token is also set as an httpOnly cookie.
+  - Refresh endpoint rotates token (old token gets revoked).
+
+4.2 Users module
+- Purpose: Manage logged-in user profile and addresses.
+- Implemented endpoints:
+  - GET /api/v1/users/me
+  - PATCH /api/v1/users/me
+  - POST /api/v1/users/me/addresses
+  - PATCH /api/v1/users/me/addresses/:addressId
+  - DELETE /api/v1/users/me/addresses/:addressId
+  - POST /api/v1/users/admin/make-admin (admin only)
+- Key behavior:
+  - Users can view/update own profile.
+  - Users can add/update/delete own addresses.
+  - If an address is marked default, old defaults are unset.
+
+4.3 Products module
+- Purpose: Public product catalog + admin management.
+- Implemented endpoints:
+  - GET /api/v1/products
+  - GET /api/v1/products/:id
+  - POST /api/v1/products (admin only)
+  - PATCH /api/v1/products/:id (admin only)
+  - DELETE /api/v1/products/:id (admin only)
+- Key behavior:
+  - Public list supports pagination, search, filters, sorting.
+  - Product list and single-product reads are cached in Redis.
+  - Slug is generated from title during create.
+  - Price/discount stored as Decimal values.
+
+4.4 Cart module
+- Purpose: Handle shopping cart operations.
+- Implemented endpoints:
+  - GET /api/v1/cart
+  - POST /api/v1/cart/items
+  - PATCH /api/v1/cart/items/:itemId
+  - DELETE /api/v1/cart/items/:itemId
+  - DELETE /api/v1/cart/clear
+- Key behavior:
+  - Cart is auto-created for user if missing.
+  - Adding same product updates quantity (upsert logic).
+  - Stock checks happen before add/update.
+
+4.5 Orders module
+- Purpose: Convert cart to order and track order lifecycle.
+- Implemented endpoints:
+  - POST /api/v1/orders
+  - GET /api/v1/orders/me
+  - GET /api/v1/orders/:orderId
+  - PATCH /api/v1/orders/:orderId/status (admin only)
+- Key behavior:
+  - Validates cart is not empty and stock is available.
+  - Builds subtotal, discount, shipping fee, and total.
+  - Creates Order + OrderItems in a transaction.
+  - Decrements product stock in same transaction.
+  - Clears cart after order is created.
+  - Saves a timeline JSON array for status history.
+
+4.6 Payments module
+- Purpose: Save payment attempts for orders.
+- Implemented endpoints:
+  - POST /api/v1/payments
+  - GET /api/v1/payments/me
+- Key behavior:
+  - Payment flow is mock/simulated, not a real gateway yet.
+  - simulate=fail can force a failed payment response.
+  - Successful payment appends "Payment successful" to order timeline.
+
+4.7 Reviews module
+- Purpose: Product review and rating system.
+- Implemented endpoints:
+  - GET /api/v1/reviews/products/:productId (public)
+  - POST /api/v1/reviews
+  - PATCH /api/v1/reviews/:reviewId
+  - DELETE /api/v1/reviews/:reviewId
+- Key behavior:
+  - One review per user per product (upsert behavior).
+  - Users can update/delete only their own reviews.
+  - Product averageRating and ratingsCount are recalculated after changes.
+
+
+5) Shared backend building blocks
+---------------------------------
+
+Decorators:
+- @Public() -> route skips JWT check.
+- @CurrentUser() -> reads current user from request token.
+- @Roles(...) -> route requires specific role(s).
+
+Guards:
+- JwtAuthGuard -> blocks unauthenticated requests.
+- RolesGuard -> blocks users without required role.
+
+Interceptor:
+- ResponseInterceptor -> wraps successful responses in a common shape.
+
+Filter:
+- GlobalExceptionFilter -> converts errors to a consistent JSON error format.
+
+Logger:
+- Winston console logger with timestamp and stack traces.
+
+
+6) Database models currently implemented
+----------------------------------------
+Main models in Prisma schema:
+- User
+- Address
+- Product
+- Review
+- Cart
+- CartItem
+- Order
+- OrderItem
+- Payment
+- RefreshToken
+
+Main enums:
+- Role: USER, ADMIN
+- OrderStatus: PENDING, SHIPPED, DELIVERED, CANCELLED
+- PaymentStatus: PENDING, AUTHORIZED, PAID, FAILED, REFUNDED
+
+
+7) API docs and testing status
+------------------------------
+- Swagger UI is available at: /docs
+- Unit test setup exists with Jest.
+- Some spec files exist, but test coverage is still basic.
+
+
+8) Important beginner notes
+---------------------------
+- Payments are simulated (mock), not integrated with Razorpay/Stripe yet.
+- Auth uses both bearer access token and refresh token cookie.
+- Product cache is invalidated on create/update/delete.
+- Error and success response formats are standardized globally.
+
+
+9) Example real user journey in this backend
+--------------------------------------------
+1. User registers/logs in.
+2. User gets access token and refresh token cookie.
+3. User fetches products.
+4. User adds items to cart.
+5. User creates order from cart.
+6. User triggers payment (currently simulated).
+7. User leaves a review for product.
+
+
+10) Where to start if you are new and want to read code
+-------------------------------------------------------
+Recommended reading order:
+1. src/main.ts (global setup)
+2. src/app.module.ts (which modules exist)
+3. src/auth/* (how login/token system works)
+4. src/products/* + prisma/schema.prisma (core ecommerce data)
+5. src/cart/* and src/orders/* (checkout flow)
+6. src/payments/* (mock payment behavior)
+7. src/reviews/* and src/users/*
+
+End of guide.
