@@ -19,6 +19,18 @@ export class ProductsController {
     return this.productsService.findAll(query);
   }
 
+  @Get(':id/recommendations')
+  findRecommendations(
+    @Param('id') id: string,
+    @Query('limit') limit?: string,
+  ) {
+    const parsedLimit = Number(limit ?? 6);
+    return this.productsService.findRecommendations(
+      id,
+      Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 20) : 6,
+    );
+  }
+
   @Get(':id')
   findById(@Param('id') id: string) {
     return this.productsService.findById(id);

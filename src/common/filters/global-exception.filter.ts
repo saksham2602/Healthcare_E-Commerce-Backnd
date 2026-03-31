@@ -13,6 +13,11 @@ export class GlobalExceptionFilter implements ExceptionFilter {
       ? exception.getResponse()
       : 'Internal server error';
 
+    if (!(exception instanceof HttpException)) {
+      // Log unexpected errors so masked 500s can be diagnosed quickly.
+      console.error('[GlobalExceptionFilter] Unexpected exception:', exception);
+    }
+
     response.status(status).json({
       success: false,
       statusCode: status,

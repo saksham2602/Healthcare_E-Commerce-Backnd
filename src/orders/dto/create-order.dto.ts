@@ -13,11 +13,20 @@ export class CreateOrderDto {
   @Min(0)
   shippingFee?: number;
 
-  @ApiPropertyOptional({ default: 0 })
+  @ApiPropertyOptional({
+    default: 0,
+    deprecated: true,
+    description: 'Deprecated. Manual discount is not allowed; use couponCode instead.',
+  })
   @IsOptional()
   @IsNumber()
   @Min(0)
   discount?: number;
+
+  @ApiPropertyOptional({ description: 'Coupon code to apply on subtotal' })
+  @IsOptional()
+  @IsString()
+  couponCode?: string;
 
   @ApiProperty({ required: false })
   @IsOptional()

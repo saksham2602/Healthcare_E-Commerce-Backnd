@@ -4,5 +4,5 @@ export type JwtPayload = {
   sub: string;
   email: string;
   role: Role;
-  tokenType: 'access' | 'refresh';
+  tokenType: 'access' | 'refresh' | 'admin_access';
 };
