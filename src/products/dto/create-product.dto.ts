@@ -37,6 +37,57 @@ export class CreateProductDto {
   @IsObject()
   medicalInfo?: Record<string, unknown>;
 
+  @ApiPropertyOptional({
+    description:
+      'Dynamic section-based content used by the storefront to render product details',
+    type: 'object',
+    additionalProperties: true,
+    example: {
+      version: 1,
+      sections: [
+        {
+          type: 'ingredients',
+          title: 'Ingredients',
+          items: [
+            {
+              name: 'Ashwagandha Extract',
+              description: 'Standardized herb extract for daily wellness support',
+              image: 'https://cdn.example.com/ingredients/ashwagandha.jpg',
+            },
+          ],
+        },
+        {
+          type: 'how_to_use',
+          title: 'How To Use',
+          media: {
+            src: 'https://cdn.example.com/products/how-to-use.jpg',
+            alt: 'Product usage visual',
+          },
+          steps: [
+            {
+              title: 'Step 1',
+              description: 'Mix one serving with water.',
+            },
+          ],
+        },
+        {
+          type: 'benefits',
+          title: 'Benefits',
+          items: [
+            {
+              title: 'Blood Sugar Management',
+              description: 'Supports healthy blood sugar levels with regular usage.',
+              image: 'https://cdn.example.com/products/benefit-1.jpg',
+            },
+          ],
+        },
+      ],
+    },
+  })
+  @IsOptional()
+  @IsObject()
+  productContent?: Record<string, unknown> | null;
+
   @ApiPropertyOptional({ type: [String], description: 'Health conditions supported by this product' })
   @IsOptional()
   @IsArray()

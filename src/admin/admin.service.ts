@@ -20,6 +20,11 @@ import { CreateProductDto } from '../products/dto/create-product.dto';
 import { UpdateProductVariantDto } from '../products/dto/update-product-variant.dto';
 import { UpdateProductDto } from '../products/dto/update-product.dto';
 import { UpsertProductVariantDto } from '../products/dto/upsert-product-variant.dto';
+import {
+  sanitizeProductContentOutput,
+  toCreateProductContentInput,
+  toUpdateProductContentInput,
+} from '../products/product-content';
 import { PrismaService } from '../database/prisma.service';
 import { AdminAuditService } from './admin-audit.service';
 import { AdminOrderQueryDto } from './dto/admin-order-query.dto';
@@ -218,6 +223,7 @@ export class AdminService {
           composition: dto.composition,
           brand: dto.brand,
           medicalInfo: dto.medicalInfo as Prisma.InputJsonValue | undefined,
+          productContent: toCreateProductContentInput(dto.productContent),
           conditions: this.normalizeHealthTags(dto.conditions),
           symptoms: this.normalizeHealthTags(dto.symptoms),
           benefits: this.normalizeBenefits(dto.benefits),
@@ -278,6 +284,9 @@ export class AdminService {
           composition: dto.composition,
           brand: dto.brand,
           medicalInfo: dto.medicalInfo as Prisma.InputJsonValue | undefined,
+          ...(dto.productContent !== undefined
+            ? { productContent: toUpdateProductContentInput(dto.productContent) }
+            : {}),
           ...(dto.conditions !== undefined
             ? { conditions: this.normalizeHealthTags(dto.conditions) }
             : {}),
@@ -559,44 +568,7 @@ export class AdminService {
       throw new NotFoundException('Product not found');
     }
 
-    if (!file?.buffer || file.buffer.length === 0) {
-      throw new BadRequestException('Image file is required');
-    }
-
-    if (!file.mimetype?.startsWith('image/')) {
-      throw new BadRequestException('Only image files are allowed');
-    }
-
-    const maxSizeMb = Number(this.config.get<string>('S3_IMAGE_MAX_SIZE_MB', '8'));
-    const maxSizeBytes = Math.max(1, maxSizeMb) * 1024 * 1024;
-    if (file.size > maxSizeBytes) {
-      throw new BadRequestException(`Image exceeds ${maxSizeMb}MB limit`);
-    }
-
-    const bucket = this.config.get<string>('S3_BUCKET_NAME');
-    const region = this.config.get<string>('S3_REGION') ?? this.config.get<string>('AWS_REGION');
-    if (!bucket || !region) {
-      throw new BadRequestException(
-        'S3 is not configured. Set S3_BUCKET_NAME and S3_REGION (or AWS_REGION).',
-      );
-    }
-
-    const extension = this.resolveImageExtension(file.originalname, file.mimetype);
-    const baseName = this.slugify(file.originalname.replace(/\.[^/.]+$/, '')) || 'image';
-    const key = `products/${productId}/${Date.now()}-${randomUUID()}-${baseName}.${extension}`;
-
-    const client = this.getS3Client(region);
-    await client.send(
-      new PutObjectCommand({
-        Bucket: bucket,
-        Key: key,
-        Body: file.buffer,
-        ContentType: file.mimetype,
-        CacheControl: 'public, max-age=31536000, immutable',
-      }),
-    );
-
-    const imageUrl = this.buildImageUrl(bucket, region, key);
+    const { imageUrl, key } = await this.uploadImageToS3(productId, file, 'images');
     const updated = await this.db.$transaction(async (tx: ProductTx) => {
       if (variantId) {
         const variant = await tx.productVariant.findFirst({
@@ -634,6 +606,32 @@ export class AdminService {
     return {
       imageUrl,
       product: this.formatProduct(updated, { onlySellableVariants: false }),
+    };
+  }
+
+  async uploadProductContentAsset(
+    adminId: string,
+    productId: string,
+    file: { originalname: string; mimetype: string; size: number; buffer: Buffer },
+  ) {
+    const product = await this.db.product.findUnique({ where: { id: productId } });
+    if (!product) {
+      throw new NotFoundException('Product not found');
+    }
+
+    const { imageUrl, key } = await this.uploadImageToS3(productId, file, 'content');
+
+    await this.audit.log({
+      adminId,
+      action: 'UPLOAD_CONTENT_IMAGE',
+      entity: 'PRODUCT',
+      entityId: productId,
+      metadata: { key, imageUrl },
+    });
+
+    return {
+      imageUrl,
+      key,
     };
   }
 
@@ -1949,9 +1947,11 @@ export class AdminService {
     const resolvedPrimaryImages = this.resolveStoredImages(
       imagesFromVariant.length ? imagesFromVariant : product.images,
     );
+    const productContent = sanitizeProductContentOutput(product.productContent);
 
     return {
       ...product,
+      productContent,
       price,
       discount: Math.max(0, mrp - price),
       stock,
@@ -2221,6 +2221,58 @@ export class AdminService {
     }
 
     return this.buildImageUrl(bucket, region, key);
+  }
+
+  private async uploadImageToS3(
+    productId: string,
+    file: { originalname: string; mimetype: string; size: number; buffer: Buffer },
+    folder?: string,
+  ) {
+    if (!file?.buffer || file.buffer.length === 0) {
+      throw new BadRequestException('Image file is required');
+    }
+
+    if (!file.mimetype?.startsWith('image/')) {
+      throw new BadRequestException('Only image files are allowed');
+    }
+
+    const maxSizeMb = Number(this.config.get<string>('S3_IMAGE_MAX_SIZE_MB', '8'));
+    const maxSizeBytes = Math.max(1, maxSizeMb) * 1024 * 1024;
+    if (file.size > maxSizeBytes) {
+      throw new BadRequestException(`Image exceeds ${maxSizeMb}MB limit`);
+    }
+
+    const bucket = this.config.get<string>('S3_BUCKET_NAME');
+    const region = this.config.get<string>('S3_REGION') ?? this.config.get<string>('AWS_REGION');
+    if (!bucket || !region) {
+      throw new BadRequestException(
+        'S3 is not configured. Set S3_BUCKET_NAME and S3_REGION (or AWS_REGION).',
+      );
+    }
+
+    const extension = this.resolveImageExtension(file.originalname, file.mimetype);
+    const baseName = this.slugify(file.originalname.replace(/\.[^/.]+$/, '')) || 'image';
+    const normalizedFolder = folder?.trim().replace(/^\/+|\/+$/g, '') || '';
+    const keyPrefix = normalizedFolder
+      ? `products/${productId}/${normalizedFolder}`
+      : `products/${productId}`;
+    const key = `${keyPrefix}/${Date.now()}-${randomUUID()}-${baseName}.${extension}`;
+
+    const client = this.getS3Client(region);
+    await client.send(
+      new PutObjectCommand({
+        Bucket: bucket,
+        Key: key,
+        Body: file.buffer,
+        ContentType: file.mimetype,
+        CacheControl: 'public, max-age=31536000, immutable',
+      }),
+    );
+
+    return {
+      key,
+      imageUrl: this.buildImageUrl(bucket, region, key),
+    };
   }
 
   private resolveImageExtension(originalName: string, mimeType: string) {

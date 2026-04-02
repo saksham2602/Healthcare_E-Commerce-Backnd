@@ -102,6 +102,7 @@ model Product {
 	composition   String?
 	brand         String?
 	medicalInfo   Json?
+	productContent Json?
 	conditions    String[]         @default([])
 	symptoms      String[]         @default([])
 	benefits      String[]         @default([])

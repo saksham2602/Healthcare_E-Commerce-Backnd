@@ -9,6 +9,11 @@ import { CreateProductDto } from './dto/create-product.dto';
 import { ProductQueryDto } from './dto/product-query.dto';
 import { UpdateProductDto } from './dto/update-product.dto';
 import { UpsertProductVariantDto } from './dto/upsert-product-variant.dto';
+import {
+  sanitizeProductContentOutput,
+  toCreateProductContentInput,
+  toUpdateProductContentInput,
+} from './product-content';
 
 type ProductWithVariants = Prisma.ProductGetPayload<{
   include: { variants: true; healthCategory: true };
@@ -64,6 +69,7 @@ export class ProductsService {
           composition: dto.composition,
           brand: dto.brand,
           medicalInfo: dto.medicalInfo as Prisma.InputJsonValue | undefined,
+          productContent: toCreateProductContentInput(dto.productContent),
           conditions: this.normalizeHealthTags(dto.conditions),
           symptoms: this.normalizeHealthTags(dto.symptoms),
           benefits: this.normalizeBenefits(dto.benefits),
@@ -347,6 +353,9 @@ export class ProductsService {
           composition: dto.composition,
           brand: dto.brand,
           medicalInfo: dto.medicalInfo as Prisma.InputJsonValue | undefined,
+          ...(dto.productContent !== undefined
+            ? { productContent: toUpdateProductContentInput(dto.productContent) }
+            : {}),
           ...(dto.conditions !== undefined
             ? { conditions: this.normalizeHealthTags(dto.conditions) }
             : {}),
@@ -665,9 +674,11 @@ export class ProductsService {
     const resolvedPrimaryImages = this.resolveStoredImages(
       imagesFromVariant.length ? imagesFromVariant : product.images,
     );
+    const productContent = sanitizeProductContentOutput(product.productContent);
 
     return {
       ...product,
+      productContent,
       price,
       discount: Math.max(0, mrp - price),
       stock,

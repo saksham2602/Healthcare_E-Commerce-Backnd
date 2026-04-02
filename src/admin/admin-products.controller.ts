@@ -131,4 +131,21 @@ export class AdminProductsController {
   ) {
     return this.adminService.uploadProductImage(adminId, productId, file, variantId);
   }
+
+  @Post(':productId/content-assets/upload')
+  @UseInterceptors(FileInterceptor('file', { limits: { fileSize: 8 * 1024 * 1024 } }))
+  @ApiOperation({ summary: 'Upload product content asset image file and return URL' })
+  uploadContentAsset(
+    @CurrentUser('sub') adminId: string,
+    @Param('productId') productId: string,
+    @UploadedFile()
+    file: {
+      originalname: string;
+      mimetype: string;
+      size: number;
+      buffer: Buffer;
+    },
+  ) {
+    return this.adminService.uploadProductContentAsset(adminId, productId, file);
+  }
 }
