@@ -3,6 +3,10 @@ import { BadRequestException, Inject, Injectable, NotFoundException } from '@nes
 import { ConfigService } from '@nestjs/config';
 import { Prisma, ProductVariant, ProductVariantForm } from '@prisma/client';
 import { Cache } from 'cache-manager';
+import {
+  DiscountEngineService,
+  DiscountPricingResult,
+} from '../discounts/discount-engine.service';
 import { PrismaService } from '../database/prisma.service';
 import { CreateProductVariantDto } from './dto/create-product-variant.dto';
 import { CreateProductDto } from './dto/create-product.dto';
@@ -43,6 +47,7 @@ export class ProductsService {
     private readonly prisma: PrismaService,
     @Inject(CACHE_MANAGER) private readonly cacheManager: Cache,
     private readonly config: ConfigService,
+    private readonly discountEngine: DiscountEngineService,
   ) {}
 
   async create(dto: CreateProductDto) {
@@ -191,8 +196,15 @@ export class ProductsService {
       this.prisma.product.count({ where }),
     ]);
 
+    const pricingByVariantId = await this.buildVariantPricingMap(items);
+
     const mappedItems = this.sortBySmartScore(
-      items.map((item) => this.mapProduct(item, { onlySellableVariants: true })),
+      items.map((item) =>
+        this.mapProduct(item, {
+          onlySellableVariants: true,
+          pricingByVariantId,
+        }),
+      ),
       query.sortOrder,
       query.sortBy === 'smart',
     );
@@ -237,7 +249,12 @@ export class ProductsService {
 
     if (!product) throw new NotFoundException('Product not found');
 
-    const mapped = this.mapProduct(product, { onlySellableVariants: true });
+    const pricingByVariantId = await this.buildVariantPricingMap([product]);
+
+    const mapped = this.mapProduct(product, {
+      onlySellableVariants: true,
+      pricingByVariantId,
+    });
 
     await this.cacheManager.set(cacheKey, mapped, 60);
     return mapped;
@@ -303,9 +320,14 @@ export class ProductsService {
       ],
     });
 
+    const pricingByVariantId = await this.buildVariantPricingMap(candidates);
+
     const scored = candidates
       .map((item) => {
-        const mapped = this.mapProduct(item, { onlySellableVariants: true });
+        const mapped = this.mapProduct(item, {
+          onlySellableVariants: true,
+          pricingByVariantId,
+        });
         const sharedConditions = this.overlapCount(base.conditions, item.conditions);
         const sharedSymptoms = this.overlapCount(base.symptoms, item.symptoms);
         const recommendationScore =
@@ -645,7 +667,10 @@ export class ProductsService {
 
   private mapProduct(
     product: ProductWithVariants,
-    options: { onlySellableVariants: boolean },
+    options: {
+      onlySellableVariants: boolean;
+      pricingByVariantId?: Map<string, DiscountPricingResult>;
+    },
   ) {
     const now = new Date();
     const variants = options.onlySellableVariants
@@ -676,31 +701,100 @@ export class ProductsService {
     );
     const productContent = sanitizeProductContentOutput(product.productContent);
 
+    const mappedVariants = variants.map((variant) =>
+      this.mapVariant(
+        variant,
+        now,
+        options.pricingByVariantId?.get(variant.id),
+      ),
+    );
+
+    const highestDiscountPercentage = mappedVariants.length
+      ? Math.max(...mappedVariants.map((variant) => variant.discountPercentage))
+      : 0;
+
+    const enrichedVariants = mappedVariants.map((variant) => ({
+      ...variant,
+      bestDeal:
+        highestDiscountPercentage > 0 &&
+        variant.discountPercentage === highestDiscountPercentage,
+    }));
+
+    const discountedStartingPrice = enrichedVariants.length
+      ? Math.min(...enrichedVariants.map((variant) => variant.finalPrice))
+      : price;
+
+    const dynamicDiscount = Math.max(0, this.roundMoney(price - discountedStartingPrice));
+
     return {
       ...product,
       productContent,
       price,
       discount: Math.max(0, mrp - price),
+      dynamicDiscount,
       stock,
       rankingScore: this.computeSmartScore(product),
       images: resolvedPrimaryImages.length
         ? resolvedPrimaryImages
         : resolvedProductImages,
       startingPrice: price,
+      discountedStartingPrice,
+      isDiscounted: dynamicDiscount > 0,
       hasAvailableVariants: variants.length > 0,
-      variants: variants.map((variant) => this.mapVariant(variant, now)),
+      variants: enrichedVariants,
     };
   }
 
-  private mapVariant(variant: ProductVariant, now: Date) {
+  private mapVariant(
+    variant: ProductVariant,
+    now: Date,
+    pricing?: DiscountPricingResult,
+  ) {
+    const originalPrice = pricing?.originalUnitPrice ?? Number(variant.price);
+    const finalPrice = pricing?.finalUnitPrice ?? Number(variant.price);
+    const savingsAmount = pricing?.savingsAmount ?? 0;
+    const discountPercentage = pricing?.discountPercentage ?? 0;
+
     return {
       ...variant,
       price: Number(variant.price),
       mrp: Number(variant.mrp),
+      originalPrice,
+      finalPrice,
+      savingsAmount,
+      discountPercentage,
+      isDiscounted: savingsAmount > 0,
+      appliedDiscounts: pricing?.appliedDiscounts ?? [],
+      limitedTime: pricing?.flags.limitedTime ?? false,
+      bestDeal: false,
       images: this.resolveStoredImages(variant.images),
       isExpired: variant.expiryDate <= now,
       isOutOfStock: variant.stock <= 0,
     };
+  }
+
+  private async buildVariantPricingMap(products: ProductWithVariants[]) {
+    const pricingInputs = products.flatMap((product) =>
+      product.variants.map((variant) => ({
+        variantId: variant.id,
+        productId: product.id,
+        categoryId: product.categoryId,
+        unitPrice: Number(variant.price),
+        quantity: 1,
+      })),
+    );
+
+    if (!pricingInputs.length) {
+      return new Map<string, DiscountPricingResult>();
+    }
+
+    const pricingResults = await this.discountEngine.calculateVariantPricingBatch(
+      pricingInputs,
+    );
+
+    return new Map(
+      pricingResults.map((result) => [result.variantId, result]),
+    );
   }
 
   private isVariantSellable(variant: ProductVariant, now: Date) {
@@ -807,6 +901,10 @@ export class ProductsService {
     }
 
     return Math.floor(numeric);
+  }
+
+  private roundMoney(value: number) {
+    return Math.round((value + Number.EPSILON) * 100) / 100;
   }
 
   private resolveStoredImages(values: string[] | null | undefined) {

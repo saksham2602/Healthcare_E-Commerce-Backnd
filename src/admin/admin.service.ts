@@ -25,6 +25,10 @@ import {
   toCreateProductContentInput,
   toUpdateProductContentInput,
 } from '../products/product-content';
+import {
+  DiscountEngineService,
+  DiscountPricingResult,
+} from '../discounts/discount-engine.service';
 import { PrismaService } from '../database/prisma.service';
 import { AdminAuditService } from './admin-audit.service';
 import { AdminOrderQueryDto } from './dto/admin-order-query.dto';
@@ -93,6 +97,7 @@ export class AdminService {
     private readonly prisma: PrismaService,
     private readonly audit: AdminAuditService,
     private readonly config: ConfigService,
+    private readonly discountEngine: DiscountEngineService,
   ) {
     this.db = this.prisma as any;
   }
@@ -167,9 +172,14 @@ export class AdminService {
       this.db.product.count({ where }),
     ]);
 
+    const pricingByVariantId = await this.buildVariantPricingMap(items);
+
     return {
       items: items.map((item: ProductWithVariants) =>
-        this.formatProduct(item, { onlySellableVariants: false }),
+        this.formatProduct(item, {
+          onlySellableVariants: false,
+          pricingByVariantId,
+        }),
       ),
       meta: {
         total,
@@ -195,7 +205,12 @@ export class AdminService {
       throw new NotFoundException('Product not found');
     }
 
-    return this.formatProduct(product, { onlySellableVariants: false });
+    const pricingByVariantId = await this.buildVariantPricingMap([product]);
+
+    return this.formatProduct(product, {
+      onlySellableVariants: false,
+      pricingByVariantId,
+    });
   }
 
   async createProduct(adminId: string, dto: CreateProductDto) {
@@ -1919,7 +1934,10 @@ export class AdminService {
 
   private formatProduct(
     product: ProductWithVariants,
-    options: { onlySellableVariants: boolean },
+    options: {
+      onlySellableVariants: boolean;
+      pricingByVariantId?: Map<string, DiscountPricingResult>;
+    },
   ) {
     const now = new Date();
     const variants = options.onlySellableVariants
@@ -1948,32 +1966,103 @@ export class AdminService {
       imagesFromVariant.length ? imagesFromVariant : product.images,
     );
     const productContent = sanitizeProductContentOutput(product.productContent);
+    const mappedVariants = variants.map((variant) =>
+      this.formatVariant(
+        variant,
+        now,
+        options.pricingByVariantId?.get(variant.id),
+      ),
+    );
+
+    const highestDiscountPercentage = mappedVariants.length
+      ? Math.max(...mappedVariants.map((variant) => variant.discountPercentage))
+      : 0;
+
+    const enrichedVariants = mappedVariants.map((variant) => ({
+      ...variant,
+      bestDeal:
+        highestDiscountPercentage > 0 &&
+        variant.discountPercentage === highestDiscountPercentage,
+    }));
+
+    const discountedStartingPrice = enrichedVariants.length
+      ? Math.min(
+          ...enrichedVariants.map((variant) => Number(variant.finalPrice ?? variant.price)),
+        )
+      : price;
+
+    const dynamicDiscount = Math.max(
+      0,
+      Number((price - discountedStartingPrice).toFixed(2)),
+    );
 
     return {
       ...product,
       productContent,
       price,
       discount: Math.max(0, mrp - price),
+      dynamicDiscount,
       stock,
       rankingScore: this.computeSmartScore(product),
       images: resolvedPrimaryImages.length
         ? resolvedPrimaryImages
         : resolvedProductImages,
       startingPrice: price,
+      discountedStartingPrice,
+      isDiscounted: dynamicDiscount > 0,
       hasAvailableVariants: variants.length > 0,
-      variants: variants.map((variant) => this.formatVariant(variant, now)),
+      variants: enrichedVariants,
     };
   }
 
-  private formatVariant(variant: ProductVariant, now: Date) {
+  private formatVariant(
+    variant: ProductVariant,
+    now: Date,
+    pricing?: DiscountPricingResult,
+  ) {
+    const originalPrice = pricing?.originalUnitPrice ?? Number(variant.price);
+    const finalPrice = pricing?.finalUnitPrice ?? Number(variant.price);
+    const savingsAmount = pricing?.savingsAmount ?? 0;
+    const discountPercentage = pricing?.discountPercentage ?? 0;
+
     return {
       ...variant,
       price: Number(variant.price),
       mrp: Number(variant.mrp),
+      originalPrice,
+      finalPrice,
+      savingsAmount,
+      discountPercentage,
+      isDiscounted: savingsAmount > 0,
+      appliedDiscounts: pricing?.appliedDiscounts ?? [],
+      limitedTime: pricing?.flags.limitedTime ?? false,
+      bestDeal: false,
       images: this.resolveStoredImages(variant.images),
       isExpired: variant.expiryDate <= now,
       isOutOfStock: variant.stock <= 0,
     };
+  }
+
+  private async buildVariantPricingMap(products: ProductWithVariants[]) {
+    const pricingInputs = products.flatMap((product) =>
+      product.variants.map((variant) => ({
+        variantId: variant.id,
+        productId: product.id,
+        categoryId: product.categoryId,
+        unitPrice: Number(variant.price),
+        quantity: 1,
+      })),
+    );
+
+    if (!pricingInputs.length) {
+      return new Map<string, DiscountPricingResult>();
+    }
+
+    const pricingResults = await this.discountEngine.calculateVariantPricingBatch(
+      pricingInputs,
+    );
+
+    return new Map(pricingResults.map((result) => [result.variantId, result]));
   }
 
   private isVariantSellable(variant: ProductVariant, now: Date) {

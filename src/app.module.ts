@@ -17,6 +17,7 @@ import { ReviewsModule } from './reviews/reviews.module';
 import { CouponsModule } from './coupons/coupons.module';
 import { winstonConfig } from './common/logger/winston.config';
 import { HealthCategoriesModule } from './health-categories/health-categories.module';
+import { DiscountsModule } from './discounts/discounts.module';
 
 @Module({
   imports: [
@@ -65,6 +66,7 @@ import { HealthCategoriesModule } from './health-categories/health-categories.mo
     PaymentsModule,
     ReviewsModule,
     CouponsModule,
+    DiscountsModule,
     HealthCategoriesModule,
     AdminModule,
   ],

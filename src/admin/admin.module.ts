@@ -15,9 +15,10 @@ import { AdminReviewsController } from './admin-reviews.controller';
 import { AdminUsersController } from './admin-users.controller';
 import { AdminService } from './admin.service';
 import { AdminJwtStrategy } from './strategies/admin-jwt.strategy';
+import { DiscountsModule } from '../discounts/discounts.module';
 
 @Module({
-  imports: [ConfigModule, JwtModule],
+  imports: [ConfigModule, JwtModule, DiscountsModule],
   controllers: [
     AdminAuthController,
     AdminProductsController,

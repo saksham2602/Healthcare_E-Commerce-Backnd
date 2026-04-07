@@ -2,6 +2,7 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { CouponType, OrderStatus, Prisma } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../database/prisma.service';
+import { DiscountEngineService } from '../discounts/discount-engine.service';
 import { CreateOrderDto } from './dto/create-order.dto';
 
 type CartWithItems = Prisma.CartGetPayload<{
@@ -24,11 +25,15 @@ type ResolvedCartItem = {
   unitDiscount: number;
   effectivePrice: number;
   lineTotal: number;
+  appliedDiscountIds: string[];
 };
 
 @Injectable()
 export class OrdersService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly discountEngine: DiscountEngineService,
+  ) {}
 
   async create(userId: string, dto: CreateOrderDto) {
     const cart = await this.prisma.cart.findUnique({
@@ -103,6 +108,15 @@ export class OrdersService {
 
     const order = await this.prisma.$transaction(async (tx) => {
       const now = new Date();
+      const discountIdsToReserve = Array.from(
+        new Set(
+          resolvedItems.flatMap((item) => item.appliedDiscountIds),
+        ),
+      );
+
+      if (discountIdsToReserve.length) {
+        await this.discountEngine.reserveDiscountUsage(tx, discountIdsToReserve);
+      }
 
       if (coupon) {
         if (coupon.usageLimit) {
@@ -268,7 +282,11 @@ export class OrdersService {
 
   private async resolveCartItems(cart: CartWithItems): Promise<ResolvedCartItem[]> {
     const now = new Date();
-    const resolved: ResolvedCartItem[] = [];
+    const resolvedContext: Array<{
+      quantity: number;
+      variant: NonNullable<CartWithItems['items'][number]['variant']>;
+      product: NonNullable<CartWithItems['items'][number]['product']>;
+    }> = [];
 
     for (const item of cart.items) {
       const variant =
@@ -308,26 +326,59 @@ export class OrdersService {
         throw new BadRequestException(`Insufficient stock for ${product.title}`);
       }
 
-      const unitPrice = this.roundMoney(Number(variant.mrp));
-      const unitDiscount = this.roundMoney(
-        Math.max(0, Number(variant.mrp) - Number(variant.price)),
-      );
-      const effectivePrice = this.roundMoney(Math.max(0, unitPrice - unitDiscount));
-      const lineTotal = this.roundMoney(effectivePrice * item.quantity);
-
-      resolved.push({
-        productId: variant.productId,
-        variantId: variant.id,
+      resolvedContext.push({
         quantity: item.quantity,
-        title: product.title,
-        unitPrice,
-        unitDiscount,
-        effectivePrice,
-        lineTotal,
+        variant,
+        product,
       });
     }
 
-    return resolved;
+    const preDiscountSubtotal = this.roundMoney(
+      resolvedContext.reduce(
+        (sum, item) => sum + Number(item.variant.price) * item.quantity,
+        0,
+      ),
+    );
+
+    const pricing = await this.discountEngine.calculateVariantPricingBatch(
+      resolvedContext.map((item) => ({
+        variantId: item.variant.id,
+        productId: item.variant.productId,
+        categoryId: item.product.categoryId,
+        unitPrice: Number(item.variant.price),
+        quantity: item.quantity,
+        orderAmountForEligibility: preDiscountSubtotal,
+      })),
+    );
+
+    const pricingByVariantId = new Map(
+      pricing.map((item) => [item.variantId, item]),
+    );
+
+    return resolvedContext.map((item) => {
+      const resolvedPricing = pricingByVariantId.get(item.variant.id);
+      if (!resolvedPricing) {
+        throw new BadRequestException(
+          `Unable to compute discount pricing for ${item.product.title}`,
+        );
+      }
+
+      return {
+        productId: item.variant.productId,
+        variantId: item.variant.id,
+        quantity: item.quantity,
+        title: item.product.title,
+        unitPrice: resolvedPricing.originalUnitPrice,
+        unitDiscount: this.roundMoney(
+          resolvedPricing.savingsAmount / resolvedPricing.quantity,
+        ),
+        effectivePrice: resolvedPricing.finalUnitPrice,
+        lineTotal: resolvedPricing.finalLinePrice,
+        appliedDiscountIds: resolvedPricing.appliedDiscounts.map(
+          (discount) => discount.id,
+        ),
+      };
+    });
   }
 
   private computeCouponDiscount(
