@@ -18,7 +18,22 @@ async function bootstrap() {
 
   app.use(helmet());
   app.use(cookieParser());
-  app.enableCors({ origin: true, credentials: true });
+
+  const corsOriginsRaw = config.get<string>('CORS_ORIGINS', '');
+  const isProduction = config.get<string>('NODE_ENV') === 'production';
+  const corsOrigins = corsOriginsRaw
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean);
+
+  if (isProduction && corsOrigins.length === 0) {
+    throw new Error('CORS_ORIGINS must be configured in production');
+  }
+
+  app.enableCors({
+    origin: corsOrigins.length ? corsOrigins : true,
+    credentials: true,
+  });
 
   app.setGlobalPrefix(config.get('API_PREFIX', 'api'));
   app.enableVersioning({ type: VersioningType.URI, defaultVersion: '1' });

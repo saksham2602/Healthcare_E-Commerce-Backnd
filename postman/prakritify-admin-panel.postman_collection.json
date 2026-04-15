@@ -414,11 +414,27 @@
       "name": "3. Order Management",
       "item": [
         {
-          "name": "Get Orders (Admin)",
+          "name": "Get Orders (Admin, Filtered)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const json = pm.response.json();",
+                  "const root = json && json.data ? json.data : json;",
+                  "const items = root && Array.isArray(root.items) ? root.items : [];",
+                  "if (items.length && items[0].id) {",
+                  "  pm.collectionVariables.set('orderId', items[0].id);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "url": {
-              "raw": "{{baseUrl}}/admin/orders?page=1&limit=10",
+              "raw": "{{baseUrl}}/admin/orders?page=1&limit=10&status=PENDING&paymentStatus=PENDING&startDate=2026-04-01T00:00:00.000Z&endDate=2026-04-30T23:59:59.999Z&userId={{userId}}",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -434,6 +450,26 @@
                 {
                   "key": "limit",
                   "value": "10"
+                },
+                {
+                  "key": "status",
+                  "value": "PENDING"
+                },
+                {
+                  "key": "paymentStatus",
+                  "value": "PENDING"
+                },
+                {
+                  "key": "startDate",
+                  "value": "2026-04-01T00:00:00.000Z"
+                },
+                {
+                  "key": "endDate",
+                  "value": "2026-04-30T23:59:59.999Z"
+                },
+                {
+                  "key": "userId",
+                  "value": "{{userId}}"
                 }
               ]
             }
@@ -441,6 +477,22 @@
         },
         {
           "name": "Get Order Details",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "const json = pm.response.json();",
+                  "const root = json && json.data ? json.data : json;",
+                  "const payments = root && Array.isArray(root.payments) ? root.payments : [];",
+                  "if (payments.length && payments[0].id) {",
+                  "  pm.collectionVariables.set('paymentId', payments[0].id);",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "url": {
@@ -457,7 +509,7 @@
           }
         },
         {
-          "name": "Update Order Status",
+          "name": "Update Order Status (Manual Lifecycle)",
           "request": {
             "method": "PATCH",
             "header": [
@@ -468,7 +520,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"status\": \"SHIPPED\",\n  \"note\": \"Packed and handed to courier\"\n}"
+              "raw": "{\n  \"newStatus\": \"ACCEPTED\",\n  \"note\": \"Stock verified and accepted by admin\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/admin/orders/{{orderId}}/status",
@@ -485,7 +537,35 @@
           }
         },
         {
-          "name": "Refund Order",
+          "name": "Update Order Notes",
+          "request": {
+            "method": "PATCH",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"notes\": \"Customer requested morning delivery window.\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/admin/orders/{{orderId}}/notes",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "admin",
+                "orders",
+                "{{orderId}}",
+                "notes"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Cancel Order (Before Shipped)",
           "request": {
             "method": "POST",
             "header": [
@@ -496,7 +576,35 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"amount\": 250,\n  \"reason\": \"Customer cancellation\"\n}"
+              "raw": "{\n  \"reason\": \"Customer changed mind before shipment\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/admin/orders/{{orderId}}/cancel",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "admin",
+                "orders",
+                "{{orderId}}",
+                "cancel"
+              ]
+            }
+          }
+        },
+        {
+          "name": "Refund Order (Returned Or Manual Override)",
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"paymentId\": \"{{paymentId}}\",\n  \"amount\": 250,\n  \"reason\": \"Manual refund approved by operations\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/admin/orders/{{orderId}}/refund",

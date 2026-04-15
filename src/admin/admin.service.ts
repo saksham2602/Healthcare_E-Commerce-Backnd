@@ -7,7 +7,10 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
 import {
+  OrderPaymentStatus,
   OrderStatus,
+  OrderStatusUpdatedBy,
+  PaymentMethod,
   PaymentStatus,
   Prisma,
   ProductVariant,
@@ -32,6 +35,8 @@ import {
 import { PrismaService } from '../database/prisma.service';
 import { AdminAuditService } from './admin-audit.service';
 import { AdminOrderQueryDto } from './dto/admin-order-query.dto';
+import { AdminOrderCancelDto } from './dto/admin-order-cancel.dto';
+import { AdminOrderNotesDto } from './dto/admin-order-notes.dto';
 import { AdminOrderStatusDto } from './dto/admin-order-status.dto';
 import { AdminPaymentQueryDto } from './dto/admin-payment-query.dto';
 import { AdminProductQueryDto } from './dto/admin-product-query.dto';
@@ -50,6 +55,7 @@ import { UpdateCategoryDto } from './dto/update-category.dto';
 import { UpdateHealthCategoryDto } from './dto/update-health-category.dto';
 import { UpdateStockDto } from './dto/update-stock.dto';
 import { ValidateCouponDto } from './dto/validate-coupon.dto';
+import { canCancelOrder, isForwardTransitionAllowed } from '../orders/order-lifecycle';
 
 type CouponTypeValue = 'PERCENTAGE' | 'FIXED';
 const CouponType = {
@@ -651,13 +657,31 @@ export class AdminService {
   }
 
   async getOrders(query: AdminOrderQueryDto) {
+    const startDate = query.startDate ? new Date(query.startDate) : undefined;
+    const endDate = query.endDate ? new Date(query.endDate) : undefined;
+
+    if (startDate && endDate && startDate > endDate) {
+      throw new BadRequestException('startDate cannot be greater than endDate');
+    }
+
     const where: Prisma.OrderWhereInput = {
       ...(query.status ? { status: query.status } : {}),
+      ...(query.paymentStatus ? { paymentStatus: query.paymentStatus } : {}),
+      ...(query.userId ? { userId: query.userId } : {}),
+      ...(startDate || endDate
+        ? {
+            createdAt: {
+              ...(startDate ? { gte: startDate } : {}),
+              ...(endDate ? { lte: endDate } : {}),
+            },
+          }
+        : {}),
       ...(query.search
         ? {
             OR: [
               { orderNumber: { contains: query.search, mode: 'insensitive' } },
               { user: { email: { contains: query.search, mode: 'insensitive' } } },
+              { user: { fullName: { contains: query.search, mode: 'insensitive' } } },
             ],
           }
         : {}),
@@ -670,11 +694,13 @@ export class AdminService {
           id: true,
           orderNumber: true,
           status: true,
+          paymentStatus: true,
+          paymentMethod: true,
           subtotal: true,
-          discount: true,
-          shippingFee: true,
-          total: true,
+          discountAmount: true,
+          finalAmount: true,
           couponCode: true,
+          notes: true,
           createdAt: true,
           updatedAt: true,
           user: { select: { id: true, email: true, fullName: true } },
@@ -698,8 +724,8 @@ export class AdminService {
   }
 
   async getOrderDetails(orderId: string) {
-    const order = await this.db.order.findUnique({
-      where: { id: orderId },
+    const order = await this.db.order.findFirst({
+      where: this.buildOrderReferenceWhere(orderId),
       include: {
         user: {
           select: {
@@ -709,13 +735,35 @@ export class AdminService {
             phone: true,
           },
         },
-        items: { include: { product: true, variant: true } },
+        items: {
+          include: {
+            product: {
+              select: {
+                id: true,
+                title: true,
+                slug: true,
+              },
+            },
+            variant: {
+              select: {
+                id: true,
+                form: true,
+                strength: true,
+                packSize: true,
+                sku: true,
+              },
+            },
+          },
+        },
         payments: {
           include: {
             refunds: true,
           },
         },
         refunds: true,
+        statusHistory: {
+          orderBy: { timestamp: 'asc' },
+        },
       },
     });
 
@@ -723,54 +771,254 @@ export class AdminService {
       throw new NotFoundException('Order not found');
     }
 
-    return order;
+    return {
+      ...order,
+      timeline: order.statusHistory.map((entry: any) => ({
+        status: entry.status,
+        updatedBy: entry.updatedBy,
+        updatedById: entry.updatedById,
+        note: entry.note,
+        timestamp: entry.timestamp,
+      })),
+    };
   }
 
   async updateOrderStatus(adminId: string, orderId: string, dto: AdminOrderStatusDto) {
-    const existing = await this.db.order.findUnique({ where: { id: orderId } });
-    if (!existing) {
-      throw new NotFoundException('Order not found');
+    const nextStatus = dto.newStatus ?? dto.status;
+    if (!nextStatus) {
+      throw new BadRequestException('newStatus is required');
     }
 
-    const timeline = Array.isArray(existing.timeline)
-      ? ([...existing.timeline] as Array<Record<string, unknown>>)
-      : [];
+    if (nextStatus === OrderStatus.CANCELLED) {
+      throw new BadRequestException('Use the cancel endpoint for cancellations');
+    }
 
-    timeline.push({
-      status: dto.status,
-      at: new Date().toISOString(),
-      note: dto.note || `Order moved to ${dto.status}`,
-      actor: 'admin',
-      adminId,
-    });
+    if (nextStatus === OrderStatus.REFUNDED) {
+      throw new BadRequestException('Use the refund endpoint for REFUNDED status');
+    }
 
-    const updated = await this.db.order.update({
-      where: { id: orderId },
-      data: {
-        status: dto.status,
-        timeline: timeline as Prisma.InputJsonValue,
+    const updated = await this.db.$transaction(
+      async (tx: any) => {
+        const existing = await tx.order.findFirst({
+          where: this.buildOrderReferenceWhere(orderId),
+          include: { items: true },
+        });
+
+        if (!existing) {
+          throw new NotFoundException('Order not found');
+        }
+
+        const resolvedOrderId = existing.id;
+
+        if (existing.status === nextStatus) {
+          throw new BadRequestException(`Order is already in status ${nextStatus}`);
+        }
+
+        if (!isForwardTransitionAllowed(existing.status, nextStatus)) {
+          throw new BadRequestException(
+            `Invalid order status transition: ${existing.status} -> ${nextStatus}`,
+          );
+        }
+
+        const timeline = this.pushOrderTimeline(existing.timeline, {
+          status: nextStatus,
+          at: new Date().toISOString(),
+          note: dto.note || `Order moved to ${nextStatus}`,
+          actor: 'admin',
+          adminId,
+        });
+
+        const data: Prisma.OrderUpdateInput = {
+          status: nextStatus,
+          timeline,
+        };
+
+        if (nextStatus === OrderStatus.ACCEPTED && !existing.stockCommitted) {
+          await this.commitOrderStock(tx, existing.items);
+          data.stockCommitted = true;
+        }
+
+        if (
+          nextStatus === OrderStatus.DELIVERED &&
+          existing.paymentMethod === PaymentMethod.COD &&
+          existing.paymentStatus === OrderPaymentStatus.PENDING
+        ) {
+          const existingCodPayment = await tx.payment.findFirst({
+            where: {
+              orderId: resolvedOrderId,
+              status: { in: [PaymentStatus.PAID, PaymentStatus.REFUNDED] },
+            },
+            select: { id: true },
+          });
+
+          if (!existingCodPayment) {
+            await tx.payment.create({
+              data: {
+                userId: existing.userId,
+                orderId: resolvedOrderId,
+                provider: 'COD',
+                providerRef: `cod_${resolvedOrderId}_${Date.now()}`,
+                amount: new Prisma.Decimal(existing.finalAmount),
+                status: PaymentStatus.PAID,
+                metadata: {
+                  source: 'admin.orderStatusDelivery',
+                  paymentMethod: 'COD',
+                },
+              },
+            });
+          }
+
+          data.paymentStatus = OrderPaymentStatus.PAID;
+        }
+
+        const order = await tx.order.update({
+          where: { id: resolvedOrderId },
+          data,
+        });
+
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId: resolvedOrderId,
+            status: nextStatus,
+            updatedBy: OrderStatusUpdatedBy.ADMIN,
+            updatedById: adminId,
+            note: dto.note,
+          },
+        });
+
+        return order;
       },
-    });
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      },
+    );
 
     await this.audit.log({
       adminId,
       action: 'UPDATE_STATUS',
       entity: 'ORDER',
-      entityId: orderId,
-      metadata: { status: dto.status },
+      entityId: updated.id,
+      metadata: { status: nextStatus, note: dto.note ?? null, orderRef: orderId },
     });
 
     return updated;
   }
 
+  async updateOrderNotes(adminId: string, orderId: string, dto: AdminOrderNotesDto) {
+    const existing = await this.db.order.findFirst({
+      where: this.buildOrderReferenceWhere(orderId),
+      select: { id: true },
+    });
+    if (!existing) {
+      throw new NotFoundException('Order not found');
+    }
+
+    const notes = dto.notes?.trim() || null;
+    const updated = await this.db.order.update({
+      where: { id: existing.id },
+      data: { notes },
+    });
+
+    await this.audit.log({
+      adminId,
+      action: 'UPDATE_ORDER_NOTES',
+      entity: 'ORDER',
+      entityId: updated.id,
+      metadata: { hasNotes: Boolean(notes), orderRef: orderId },
+    });
+
+    return updated;
+  }
+
+  async cancelOrder(adminId: string, orderId: string, dto: AdminOrderCancelDto) {
+    const note = dto.reason?.trim() || 'Order cancelled by admin';
+
+    const cancelled = await this.db.$transaction(
+      async (tx: any) => {
+        const existing = await tx.order.findFirst({
+          where: this.buildOrderReferenceWhere(orderId),
+          include: { items: true },
+        });
+
+        if (!existing) {
+          throw new NotFoundException('Order not found');
+        }
+
+        const resolvedOrderId = existing.id;
+
+        if (!canCancelOrder(existing.status)) {
+          throw new BadRequestException('Order can only be cancelled before it is shipped');
+        }
+
+        if (existing.stockCommitted) {
+          await this.releaseOrderStock(tx, existing.items);
+        }
+
+        const timeline = this.pushOrderTimeline(existing.timeline, {
+          status: OrderStatus.CANCELLED,
+          at: new Date().toISOString(),
+          note,
+          actor: 'admin',
+          adminId,
+        });
+
+        const updated = await tx.order.update({
+          where: { id: resolvedOrderId },
+          data: {
+            status: OrderStatus.CANCELLED,
+            stockCommitted: false,
+            timeline,
+          },
+        });
+
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId: resolvedOrderId,
+            status: OrderStatus.CANCELLED,
+            updatedBy: OrderStatusUpdatedBy.ADMIN,
+            updatedById: adminId,
+            note,
+          },
+        });
+
+        return updated;
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+      },
+    );
+
+    await this.audit.log({
+      adminId,
+      action: 'CANCEL_ORDER',
+      entity: 'ORDER',
+      entityId: cancelled.id,
+      metadata: { reason: dto.reason ?? null, orderRef: orderId },
+    });
+
+    return cancelled;
+  }
+
   async refundOrder(adminId: string, orderId: string, dto: InitiateRefundDto) {
-    const order = await this.db.order.findUnique({
-      where: { id: orderId },
-      include: { payments: { orderBy: { createdAt: 'desc' } } },
+    const order = await this.db.order.findFirst({
+      where: this.buildOrderReferenceWhere(orderId),
+      include: {
+        payments: { orderBy: { createdAt: 'desc' } },
+        refunds: {
+          where: { status: RefundStatus.PROCESSED },
+        },
+      },
     });
 
     if (!order) {
       throw new NotFoundException('Order not found');
+    }
+
+    const isManualOverride = order.status !== OrderStatus.RETURNED;
+    if (isManualOverride && !dto.reason?.trim()) {
+      throw new BadRequestException(
+        'Reason is required when refund is manually triggered before RETURNED status',
+      );
     }
 
     const payment = dto.paymentId
@@ -783,7 +1031,18 @@ export class AdminService {
       throw new BadRequestException('No eligible payment found for refund');
     }
 
-    return this.initiateRefund(adminId, payment.id, dto);
+    return this.initiateRefund(adminId, payment.id, dto, { orderRef: orderId });
+  }
+
+  private buildOrderReferenceWhere(orderRef: string): Prisma.OrderWhereInput {
+    const normalized = orderRef.trim();
+    if (!normalized) {
+      throw new BadRequestException('orderId is required');
+    }
+
+    return {
+      OR: [{ id: normalized }, { orderNumber: normalized }],
+    };
   }
 
   async getUsers(query: AdminUserQueryDto) {
@@ -1096,7 +1355,12 @@ export class AdminService {
     return payment;
   }
 
-  async initiateRefund(adminId: string, paymentId: string, dto: InitiateRefundDto) {
+  async initiateRefund(
+    adminId: string,
+    paymentId: string,
+    dto: InitiateRefundDto,
+    context?: { orderRef?: string },
+  ) {
     const payment = await this.db.payment.findUnique({
       where: { id: paymentId },
       include: { order: true },
@@ -1110,10 +1374,22 @@ export class AdminService {
       throw new BadRequestException('Payment is not eligible for refund');
     }
 
+    const aggregate = await this.db.refund.aggregate({
+      where: {
+        paymentId: payment.id,
+        status: RefundStatus.PROCESSED,
+      },
+      _sum: { amount: true },
+    });
+
+    const alreadyRefundedAmount = Number(aggregate._sum.amount ?? 0);
     const paymentAmount = Number(payment.amount);
-    if (dto.amount > paymentAmount) {
-      throw new BadRequestException('Refund amount exceeds payment amount');
+    if (dto.amount + alreadyRefundedAmount > paymentAmount) {
+      throw new BadRequestException('Refund amount exceeds paid amount');
     }
+
+    const refundTotalAfterThisRequest = alreadyRefundedAmount + dto.amount;
+    const isFullyRefunded = refundTotalAfterThisRequest >= paymentAmount - 0.0001;
 
     const refund = await this.db.$transaction(async (tx: any) => {
       const createdRefund = await tx.refund.create({
@@ -1135,7 +1411,7 @@ export class AdminService {
       await tx.payment.update({
         where: { id: payment.id },
         data: {
-          status: PaymentStatus.REFUNDED,
+          status: isFullyRefunded ? PaymentStatus.REFUNDED : payment.status,
         },
       });
 
@@ -1144,9 +1420,11 @@ export class AdminService {
         : [];
 
       timeline.push({
-        status: payment.order.status,
+        status: isFullyRefunded ? OrderStatus.REFUNDED : payment.order.status,
         at: new Date().toISOString(),
-        note: `Refund processed: ${dto.amount}`,
+        note: isFullyRefunded
+          ? `Refund processed in full: ${dto.amount}`
+          : `Partial refund processed: ${dto.amount}`,
         actor: 'admin',
         adminId,
       });
@@ -1154,7 +1432,20 @@ export class AdminService {
       await tx.order.update({
         where: { id: payment.order.id },
         data: {
+          ...(isFullyRefunded ? { status: OrderStatus.REFUNDED } : {}),
           timeline: timeline as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.orderStatusHistory.create({
+        data: {
+          orderId: payment.order.id,
+          status: isFullyRefunded ? OrderStatus.REFUNDED : payment.order.status,
+          updatedBy: OrderStatusUpdatedBy.ADMIN,
+          updatedById: adminId,
+          note: isFullyRefunded
+            ? `Refund processed in full: ${dto.amount}`
+            : `Partial refund processed: ${dto.amount}`,
         },
       });
 
@@ -1166,7 +1457,12 @@ export class AdminService {
       action: 'REFUND',
       entity: 'PAYMENT',
       entityId: paymentId,
-      metadata: { amount: dto.amount, reason: dto.reason },
+      metadata: {
+        amount: dto.amount,
+        reason: dto.reason,
+        isFullyRefunded,
+        orderRef: context?.orderRef,
+      },
     });
 
     return refund;
@@ -1643,6 +1939,86 @@ export class AdminService {
     });
 
     return { message: 'Coupon deleted' };
+  }
+
+  private pushOrderTimeline(
+    existingTimeline: Prisma.JsonValue,
+    entry: Record<string, unknown>,
+  ): Prisma.InputJsonValue {
+    const timeline = Array.isArray(existingTimeline)
+      ? ([...existingTimeline] as Array<Record<string, unknown>>)
+      : [];
+
+    timeline.push(entry);
+    return timeline as Prisma.InputJsonValue;
+  }
+
+  private async commitOrderStock(
+    tx: Prisma.TransactionClient,
+    items: Array<{
+      variantId: string | null;
+      productId: string | null;
+      quantity: number;
+      productName: string;
+    }>,
+  ) {
+    const now = new Date();
+
+    for (const item of items) {
+      if (!item.variantId) {
+        throw new BadRequestException(`Missing variant on order item: ${item.productName}`);
+      }
+
+      const reserved = await tx.productVariant.updateMany({
+        where: {
+          id: item.variantId,
+          isActive: true,
+          expiryDate: { gt: now },
+          stock: { gte: item.quantity },
+        },
+        data: {
+          stock: { decrement: item.quantity },
+        },
+      });
+
+      if (reserved.count === 0) {
+        throw new BadRequestException(
+          `Insufficient stock while accepting order for ${item.productName}`,
+        );
+      }
+
+      if (item.productId) {
+        await tx.product.updateMany({
+          where: { id: item.productId },
+          data: { stock: { decrement: item.quantity } },
+        });
+      }
+    }
+  }
+
+  private async releaseOrderStock(
+    tx: Prisma.TransactionClient,
+    items: Array<{
+      variantId: string | null;
+      productId: string | null;
+      quantity: number;
+    }>,
+  ) {
+    for (const item of items) {
+      if (item.variantId) {
+        await tx.productVariant.updateMany({
+          where: { id: item.variantId },
+          data: { stock: { increment: item.quantity } },
+        });
+      }
+
+      if (item.productId) {
+        await tx.product.updateMany({
+          where: { id: item.productId },
+          data: { stock: { increment: item.quantity } },
+        });
+      }
+    }
   }
 
   private resolveCreateVariants(dto: CreateProductDto, slug: string): CreateProductVariantDto[] {

@@ -3,10 +3,12 @@ import {
   Controller,
   HttpCode,
   Post,
+  UnauthorizedException,
   Req,
   Res,
   UseGuards,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { ApiBearerAuth, ApiOperation, ApiTags } from '@nestjs/swagger';
 import { Request, Response } from 'express';
 import { CurrentUser } from '../common/decorators/current-user.decorator';
@@ -20,7 +22,10 @@ import { RegisterDto } from './dto/register.dto';
 @ApiTags('auth')
 @Controller({ path: 'auth', version: '1' })
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly config: ConfigService,
+  ) {}
 
   @Public()
   @Post('register')
@@ -50,8 +55,12 @@ export class AuthController {
     @Res({ passthrough: true }) res: Response,
     @Req() req: Request,
   ) {
-    const payload = this.parseUnverifiedToken(dto.refreshToken);
-    const data = await this.authService.refresh(payload.sub, dto.refreshToken, req.headers['user-agent'], req.ip);
+    const refreshToken = dto.refreshToken?.trim() || req.cookies?.refreshToken;
+    if (!refreshToken) {
+      throw new UnauthorizedException('Refresh token is required');
+    }
+
+    const data = await this.authService.refresh(refreshToken, req.headers['user-agent'], req.ip);
     this.setRefreshCookie(res, data.refreshToken);
     return { accessToken: data.accessToken };
   }
@@ -63,26 +72,61 @@ export class AuthController {
   async logout(
     @CurrentUser('sub') userId: string,
     @Body() body: { refreshToken?: string },
+    @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
   ) {
-    const data = await this.authService.logout(userId, body?.refreshToken);
+    const refreshToken = body?.refreshToken ?? req.cookies?.refreshToken;
+    const data = await this.authService.logout(userId, refreshToken);
     res.clearCookie('refreshToken');
     return data;
   }
 
   private setRefreshCookie(res: Response, token: string) {
+    const isProduction = this.config.get<string>('NODE_ENV') === 'production';
+    const secure = this.config.get<string>('COOKIE_SECURE')
+      ? this.config.get<string>('COOKIE_SECURE') === 'true'
+      : isProduction;
+
+    const sameSiteRaw = this.config.get<string>('COOKIE_SAMESITE', 'lax').toLowerCase();
+    const sameSite = (['lax', 'strict', 'none'].includes(sameSiteRaw)
+      ? sameSiteRaw
+      : 'lax') as 'lax' | 'strict' | 'none';
+
+    const domain = this.config.get<string>('COOKIE_DOMAIN')?.trim();
+
     res.cookie('refreshToken', token, {
       httpOnly: true,
-      secure: false,
-      sameSite: 'lax',
-      maxAge: 7 * 24 * 60 * 60 * 1000,
+      secure,
+      sameSite,
+      ...(domain ? { domain } : {}),
+      maxAge: this.resolveRefreshCookieMaxAge(),
       path: '/',
     });
   }
 
-  private parseUnverifiedToken(token: string): { sub: string } {
-    const [, payload] = token.split('.');
-    const json = Buffer.from(payload, 'base64url').toString('utf8');
-    return JSON.parse(json) as { sub: string };
+  private resolveRefreshCookieMaxAge() {
+    const configured = this.config.get<string>('JWT_REFRESH_EXPIRES_IN', '30d');
+    const raw = String(configured || '').trim();
+
+    if (/^\d+$/.test(raw)) {
+      return Number(raw) * 1000;
+    }
+
+    const match = raw.match(/^(\d+)(ms|s|m|h|d)$/i);
+    if (!match) {
+      return 30 * 24 * 60 * 60 * 1000;
+    }
+
+    const quantity = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    const unitFactor: Record<string, number> = {
+      ms: 1,
+      s: 1000,
+      m: 60 * 1000,
+      h: 60 * 60 * 1000,
+      d: 24 * 60 * 60 * 1000,
+    };
+
+    return quantity * unitFactor[unit];
   }
 }

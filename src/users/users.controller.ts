@@ -6,6 +6,7 @@ import { Role } from '../common/constants/roles.enum';
 import { JwtAuthGuard } from '../common/guards/jwt-auth.guard';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { UpsertAddressDto } from './dto/upsert-address.dto';
+import { UpdateAddressDto } from './dto/update-address.dto';
 import { UpdateProfileDto } from './dto/update-profile.dto';
 import { UsersService } from './users.service';
 
@@ -26,16 +27,31 @@ export class UsersController {
     return this.usersService.updateProfile(userId, dto);
   }
 
+  @Get('me/addresses')
+  listAddresses(@CurrentUser('sub') userId: string) {
+    return this.usersService.listAddresses(userId);
+  }
+
+  @Get('me/addresses/:addressId')
+  getAddress(@CurrentUser('sub') userId: string, @Param('addressId') addressId: string) {
+    return this.usersService.getAddress(userId, addressId);
+  }
+
   @Post('me/addresses')
   addAddress(@CurrentUser('sub') userId: string, @Body() dto: UpsertAddressDto) {
     return this.usersService.addAddress(userId, dto);
+  }
+
+  @Patch('me/addresses/:addressId/default')
+  setDefaultAddress(@CurrentUser('sub') userId: string, @Param('addressId') addressId: string) {
+    return this.usersService.setDefaultAddress(userId, addressId);
   }
 
   @Patch('me/addresses/:addressId')
   updateAddress(
     @CurrentUser('sub') userId: string,
     @Param('addressId') addressId: string,
-    @Body() dto: UpsertAddressDto,
+    @Body() dto: UpdateAddressDto,
   ) {
     return this.usersService.updateAddress(userId, addressId, dto);
   }
@@ -46,7 +62,7 @@ export class UsersController {
   }
 
   @Post('admin/make-admin')
-  @Roles(Role.ADMIN)
+  @Roles(Role.SUPER_ADMIN)
   makeAdmin(@Body() body: { email: string }) {
     return this.usersService.createAdmin(body.email);
   }

@@ -14,7 +14,13 @@ import { RefreshTokenStrategy } from './strategies/refresh.strategy';
     JwtModule.registerAsync({
       inject: [ConfigService],
       useFactory: (config: ConfigService) => ({
-        secret: config.get('JWT_ACCESS_SECRET', 'change-me-access'),
+        secret:
+          config.get<string>('JWT_ACCESS_SECRET') ||
+          (config.get<string>('NODE_ENV') === 'production'
+            ? (() => {
+                throw new Error('JWT_ACCESS_SECRET must be configured in production');
+              })()
+            : 'change-me-access'),
       }),
     }),
   ],

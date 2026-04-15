@@ -28,18 +28,36 @@ export class CartService {
 
   async addItem(userId: string, dto: AddCartItemDto) {
     const variant = await this.resolveVariantForCart(dto);
-    this.assertVariantPurchasable(variant, dto.quantity);
-
     const cart = await this.getOrCreateCart(userId);
-    await this.prisma.cartItem.upsert({
-      where: { cartId_variantId: { cartId: cart.id, variantId: variant.id } },
-      update: { quantity: { increment: dto.quantity } },
-      create: {
-        cartId: cart.id,
-        productId: variant.productId,
-        variantId: variant.id,
-        quantity: dto.quantity,
-      },
+
+    await this.prisma.$transaction(async (tx) => {
+      const currentVariant = await tx.productVariant.findUnique({
+        where: { id: variant.id },
+        include: { product: true },
+      });
+
+      if (!currentVariant) {
+        throw new NotFoundException('Variant not found');
+      }
+
+      const existing = await tx.cartItem.findUnique({
+        where: { cartId_variantId: { cartId: cart.id, variantId: variant.id } },
+        select: { quantity: true },
+      });
+
+      const requestedQuantity = (existing?.quantity ?? 0) + dto.quantity;
+      this.assertVariantPurchasable(currentVariant, requestedQuantity);
+
+      await tx.cartItem.upsert({
+        where: { cartId_variantId: { cartId: cart.id, variantId: variant.id } },
+        update: { quantity: { increment: dto.quantity } },
+        create: {
+          cartId: cart.id,
+          productId: currentVariant.productId,
+          variantId: currentVariant.id,
+          quantity: dto.quantity,
+        },
+      });
     });
 
     return this.getMyCart(userId);

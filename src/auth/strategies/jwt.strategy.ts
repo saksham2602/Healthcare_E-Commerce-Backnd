@@ -7,10 +7,18 @@ import { JwtPayload } from '../../common/types/jwt-payload.type';
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy, 'jwt') {
   constructor(config: ConfigService) {
+    const secret =
+      config.get<string>('JWT_ACCESS_SECRET') ||
+      (config.get<string>('NODE_ENV') === 'production'
+        ? (() => {
+            throw new Error('JWT_ACCESS_SECRET must be configured in production');
+          })()
+        : 'change-me-access');
+
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: config.get('JWT_ACCESS_SECRET', 'change-me-access'),
+      secretOrKey: secret,
     });
   }
 

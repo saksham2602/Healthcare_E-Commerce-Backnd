@@ -12,6 +12,7 @@
     "prisma:migrate": "prisma migrate dev",
     "prisma:deploy": "prisma migrate deploy",
     "seed:mock-products": "node scripts/seed-mock-products.js",
+    "seed:orders": "node scripts/seed-orders.js",
     "seed:products:fresh": "node scripts/reseed-products-health.js",
     "seed:products:sections": "node scripts/reseed-products-sections.js",
     "test": "jest",

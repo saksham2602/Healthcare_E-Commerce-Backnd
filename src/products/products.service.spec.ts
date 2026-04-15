@@ -21,7 +21,15 @@ describe('ProductsService', () => {
     clear: jest.fn(),
   } as any;
 
-  const service = new ProductsService(prisma, cache);
+  const config = {
+    get: jest.fn(),
+  } as any;
+
+  const discountEngine = {
+    calculateVariantPricingBatch: jest.fn().mockResolvedValue([]),
+  } as any;
+
+  const service = new ProductsService(prisma, cache, config, discountEngine);
 
   beforeEach(() => {
     jest.clearAllMocks();

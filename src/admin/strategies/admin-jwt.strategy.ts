@@ -8,10 +8,19 @@ import { JwtPayload } from '../../common/types/jwt-payload.type';
 @Injectable()
 export class AdminJwtStrategy extends PassportStrategy(Strategy, 'admin-jwt') {
   constructor(config: ConfigService) {
+    const secret =
+      config.get<string>('ADMIN_JWT_ACCESS_SECRET') ||
+      config.get<string>('JWT_ACCESS_SECRET') ||
+      (config.get<string>('NODE_ENV') === 'production'
+        ? (() => {
+            throw new Error('ADMIN_JWT_ACCESS_SECRET or JWT_ACCESS_SECRET must be configured in production');
+          })()
+        : 'change-me-access');
+
     super({
       jwtFromRequest: ExtractJwt.fromAuthHeaderAsBearerToken(),
       ignoreExpiration: false,
-      secretOrKey: config.get('ADMIN_JWT_ACCESS_SECRET') || config.get('JWT_ACCESS_SECRET', 'change-me-access'),
+      secretOrKey: secret,
     });
   }
 

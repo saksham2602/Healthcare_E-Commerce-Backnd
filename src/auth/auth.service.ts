@@ -16,7 +16,8 @@ export class AuthService {
   ) {}
 
   async register(dto: RegisterDto) {
-    const exists = await this.prisma.user.findUnique({ where: { email: dto.email } });
+    const normalizedEmail = this.normalizeEmail(dto.email);
+    const exists = await this.prisma.user.findUnique({ where: { email: normalizedEmail } });
     if (exists) {
       throw new ForbiddenException('Email already registered');
     }
@@ -24,7 +25,7 @@ export class AuthService {
     const passwordHash = await bcrypt.hash(dto.password, 12);
     const user = await this.prisma.user.create({
       data: {
-        email: dto.email,
+        email: normalizedEmail,
         fullName: dto.fullName,
         passwordHash,
         role: Role.USER,
@@ -37,9 +38,14 @@ export class AuthService {
   }
 
   async login(email: string, password: string, userAgent?: string, ipAddress?: string) {
-    const user = await this.prisma.user.findUnique({ where: { email } });
-    if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+    const normalizedEmail = this.normalizeEmail(email);
+    const user = await this.prisma.user.findUnique({ where: { email: normalizedEmail } });
+    if (!user || user.deletedAt || !(await bcrypt.compare(password, user.passwordHash))) {
       throw new UnauthorizedException('Invalid credentials');
+    }
+
+    if (!user.isActive || user.blockedAt) {
+      throw new ForbiddenException('Account is inactive or blocked');
     }
 
     const tokens = await this.issueTokens(user.id, user.email, user.role, userAgent, ipAddress);
@@ -49,7 +55,10 @@ export class AuthService {
     };
   }
 
-  async refresh(userId: string, refreshToken: string, userAgent?: string, ipAddress?: string) {
+  async refresh(refreshToken: string, userAgent?: string, ipAddress?: string) {
+    const payload = await this.verifyRefreshToken(refreshToken);
+    const userId = payload.sub;
+
     const valid = await this.validateRefreshToken(userId, refreshToken);
     if (!valid) {
       throw new UnauthorizedException('Invalid refresh token');
@@ -58,6 +67,10 @@ export class AuthService {
     const user = await this.prisma.user.findUnique({ where: { id: userId } });
     if (!user) {
       throw new UnauthorizedException('User no longer exists');
+    }
+
+    if (!user.isActive || user.blockedAt || user.deletedAt) {
+      throw new UnauthorizedException('User account is inactive');
     }
 
     await this.revokeRefreshToken(userId, refreshToken);
@@ -84,22 +97,25 @@ export class AuthService {
     userAgent?: string,
     ipAddress?: string,
   ) {
+    const accessSecret = this.getJwtSecret('JWT_ACCESS_SECRET', 'change-me-access');
+    const refreshSecret = this.getJwtSecret('JWT_REFRESH_SECRET', 'change-me-refresh');
+
     const normalizedRole = role as Role;
     const accessPayload: JwtPayload = { sub: userId, email, role: normalizedRole, tokenType: 'access' };
     const refreshPayload: JwtPayload = { sub: userId, email, role: normalizedRole, tokenType: 'refresh' };
 
     const accessToken = await this.jwtService.signAsync(accessPayload, {
-      secret: this.config.get('JWT_ACCESS_SECRET', 'change-me-access'),
-      expiresIn: this.config.get('JWT_ACCESS_EXPIRES_IN', '15m'),
+      secret: accessSecret,
+      expiresIn: this.config.get('JWT_ACCESS_EXPIRES_IN', '1h'),
     });
 
     const refreshToken = await this.jwtService.signAsync(refreshPayload, {
-      secret: this.config.get('JWT_REFRESH_SECRET', 'change-me-refresh'),
-      expiresIn: this.config.get('JWT_REFRESH_EXPIRES_IN', '7d'),
+      secret: refreshSecret,
+      expiresIn: this.config.get('JWT_REFRESH_EXPIRES_IN', '30d'),
     });
 
     const refreshHash = await bcrypt.hash(refreshToken, 10);
-    const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    const expiresAt = new Date(Date.now() + this.resolveRefreshTtlMs());
 
     await this.prisma.refreshToken.create({
       data: {
@@ -112,6 +128,78 @@ export class AuthService {
     });
 
     return { accessToken, refreshToken };
+  }
+
+  private async verifyRefreshToken(refreshToken: string): Promise<JwtPayload> {
+    try {
+      const payload = await this.jwtService.verifyAsync<JwtPayload>(refreshToken, {
+        secret: this.getJwtSecret('JWT_REFRESH_SECRET', 'change-me-refresh'),
+      });
+
+      if (!payload?.sub || payload.tokenType !== 'refresh') {
+        throw new UnauthorizedException('Invalid refresh token');
+      }
+
+      return payload;
+    } catch {
+      throw new UnauthorizedException('Invalid refresh token');
+    }
+  }
+
+  private resolveRefreshTtlMs() {
+    const configured = this.config.get<string>('JWT_REFRESH_EXPIRES_IN', '30d');
+    const parsed = this.parseDurationToMs(configured);
+    if (!parsed || parsed <= 0) {
+      return 30 * 24 * 60 * 60 * 1000;
+    }
+
+    return parsed;
+  }
+
+  private parseDurationToMs(value: string) {
+    const raw = String(value || '').trim();
+    if (!raw) {
+      return null;
+    }
+
+    if (/^\d+$/.test(raw)) {
+      return Number(raw) * 1000;
+    }
+
+    const match = raw.match(/^(\d+)(ms|s|m|h|d)$/i);
+    if (!match) {
+      return null;
+    }
+
+    const quantity = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    const unitFactor: Record<string, number> = {
+      ms: 1,
+      s: 1000,
+      m: 60 * 1000,
+      h: 60 * 60 * 1000,
+      d: 24 * 60 * 60 * 1000,
+    };
+
+    return quantity * unitFactor[unit];
+  }
+
+  private getJwtSecret(key: string, fallback: string) {
+    const configured = this.config.get<string>(key)?.trim();
+    if (configured) {
+      return configured;
+    }
+
+    const isProduction = this.config.get<string>('NODE_ENV') === 'production';
+    if (isProduction) {
+      throw new Error(`${key} must be configured in production`);
+    }
+
+    return fallback;
+  }
+
+  private normalizeEmail(email: string) {
+    return email.trim().toLowerCase();
   }
 
   private async validateRefreshToken(userId: string, refreshToken: string) {

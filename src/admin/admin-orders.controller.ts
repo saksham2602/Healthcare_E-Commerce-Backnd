@@ -6,6 +6,8 @@ import { Roles } from '../common/decorators/roles.decorator';
 import { RolesGuard } from '../common/guards/roles.guard';
 import { AdminJwtAuthGuard } from './guards/admin-jwt-auth.guard';
 import { AdminService } from './admin.service';
+import { AdminOrderCancelDto } from './dto/admin-order-cancel.dto';
+import { AdminOrderNotesDto } from './dto/admin-order-notes.dto';
 import { AdminOrderQueryDto } from './dto/admin-order-query.dto';
 import { AdminOrderStatusDto } from './dto/admin-order-status.dto';
 import { InitiateRefundDto } from './dto/initiate-refund.dto';
@@ -31,7 +33,7 @@ export class AdminOrdersController {
   }
 
   @Patch(':orderId/status')
-  @ApiOperation({ summary: 'Update order status: pending/shipped/delivered/cancelled' })
+  @ApiOperation({ summary: 'Update order status with strict lifecycle transition validation' })
   updateStatus(
     @CurrentUser('sub') adminId: string,
     @Param('orderId') orderId: string,
@@ -40,8 +42,28 @@ export class AdminOrdersController {
     return this.adminService.updateOrderStatus(adminId, orderId, dto);
   }
 
+  @Patch(':orderId/notes')
+  @ApiOperation({ summary: 'Update internal order notes' })
+  updateNotes(
+    @CurrentUser('sub') adminId: string,
+    @Param('orderId') orderId: string,
+    @Body() dto: AdminOrderNotesDto,
+  ) {
+    return this.adminService.updateOrderNotes(adminId, orderId, dto);
+  }
+
+  @Post(':orderId/cancel')
+  @ApiOperation({ summary: 'Cancel order before shipment starts' })
+  cancelOrder(
+    @CurrentUser('sub') adminId: string,
+    @Param('orderId') orderId: string,
+    @Body() dto: AdminOrderCancelDto,
+  ) {
+    return this.adminService.cancelOrder(adminId, orderId, dto);
+  }
+
   @Post(':orderId/refund')
-  @ApiOperation({ summary: 'Handle order refund' })
+  @ApiOperation({ summary: 'Handle order refund with paid-amount safeguards' })
   refund(
     @CurrentUser('sub') adminId: string,
     @Param('orderId') orderId: string,
