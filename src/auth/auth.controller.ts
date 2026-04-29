@@ -105,7 +105,7 @@ export class AuthController {
   }
 
   private resolveRefreshCookieMaxAge() {
-    const configured = this.config.get<string>('JWT_REFRESH_EXPIRES_IN', '30d');
+    const configured = this.config.get<string>('JWT_REFRESH_EXPIRES_IN', '7d');
     const raw = String(configured || '').trim();
 
     if (/^\d+$/.test(raw)) {
@@ -114,7 +114,7 @@ export class AuthController {
 
     const match = raw.match(/^(\d+)(ms|s|m|h|d)$/i);
     if (!match) {
-      return 30 * 24 * 60 * 60 * 1000;
+      return 7 * 24 * 60 * 60 * 1000;
     }
 
     const quantity = Number(match[1]);

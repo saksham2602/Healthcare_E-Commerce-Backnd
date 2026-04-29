@@ -1,0 +1,5 @@
+ALTER TABLE "Order"
+ADD COLUMN IF NOT EXISTS "deliveryAgentName" TEXT;
+
+ALTER TABLE "Order"
+ADD COLUMN IF NOT EXISTS "trackingId" TEXT;

@@ -11,6 +11,8 @@ import { GlobalExceptionFilter } from './common/filters/global-exception.filter'
 import { ResponseInterceptor } from './common/interceptors/response.interceptor';
 import { PrismaService } from './database/prisma.service';
 
+const DEV_LOCALHOST_ORIGIN = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/i;
+
 async function bootstrap() {
   const app = await NestFactory.create(AppModule, { bufferLogs: true });
   const config = app.get(ConfigService);
@@ -30,8 +32,27 @@ async function bootstrap() {
     throw new Error('CORS_ORIGINS must be configured in production');
   }
 
+  const allowedOrigins = new Set(corsOrigins);
+
   app.enableCors({
-    origin: corsOrigins.length ? corsOrigins : true,
+    origin: (origin: string | undefined, callback: (err: Error | null, allow?: boolean) => void) => {
+      if (!origin) {
+        callback(null, true);
+        return;
+      }
+
+      if (allowedOrigins.has(origin)) {
+        callback(null, true);
+        return;
+      }
+
+      if (!isProduction && DEV_LOCALHOST_ORIGIN.test(origin)) {
+        callback(null, true);
+        return;
+      }
+
+      callback(new Error('Not allowed by CORS'));
+    },
     credentials: true,
   });
 
@@ -50,16 +71,21 @@ async function bootstrap() {
   app.useGlobalInterceptors(new ResponseInterceptor());
   app.useGlobalFilters(new GlobalExceptionFilter());
 
-  const swaggerConfig = new DocumentBuilder()
-    .setTitle(config.get('APP_NAME', 'Prakritify API'))
-    .setDescription('Production-grade ecommerce backend for Prakritify')
-    .setVersion('1.0.0')
-    .addBearerAuth()
-    .addCookieAuth('refreshToken')
-    .build();
+  const enableSwagger =
+    config.get<string>('ENABLE_SWAGGER', isProduction ? 'false' : 'true') === 'true';
 
-  const doc = SwaggerModule.createDocument(app, swaggerConfig);
-  SwaggerModule.setup('docs', app, doc);
+  if (enableSwagger) {
+    const swaggerConfig = new DocumentBuilder()
+      .setTitle(config.get('APP_NAME', 'Prakritify API'))
+      .setDescription('Production-grade ecommerce backend for Prakritify')
+      .setVersion('1.0.0')
+      .addBearerAuth()
+      .addCookieAuth('refreshToken')
+      .build();
+
+    const doc = SwaggerModule.createDocument(app, swaggerConfig);
+    SwaggerModule.setup('docs', app, doc);
+  }
 
   const prisma = app.get(PrismaService);
   await prisma.enableShutdownHooks(app);

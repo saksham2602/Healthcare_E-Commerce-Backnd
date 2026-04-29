@@ -75,6 +75,52 @@ enum RefundStatus {
 	REJECTED
 }
 
+enum ReturnStatus {
+	REQUESTED
+	UNDER_REVIEW
+	APPROVED
+	REJECTED
+	PICKUP_SCHEDULED
+	IN_TRANSIT
+	RECEIVED
+	REFUND_INITIATED
+	REFUND_COMPLETED
+}
+
+enum ResolutionType {
+	REFUND
+	REPLACEMENT
+}
+
+enum ReturnItemCondition {
+	DAMAGED
+	UNUSED
+	WRONG_ITEM
+}
+
+enum RefundTxStatus {
+	INITIATED
+	SUCCESS
+	FAILED
+}
+
+enum RefundMethodType {
+	ORIGINAL
+	UPI
+	BANK
+}
+
+enum SavedRefundMethodType {
+	UPI
+	BANK
+}
+
+enum ReturnRiskBucket {
+	LOW
+	MEDIUM
+	HIGH
+}
+
 enum ProductVariantForm {
 	TABLET
 	SYRUP
@@ -100,6 +146,9 @@ model User {
 	reviews         Review[]
 	cart            Cart?
 	orders          Order[]
+	returnCases     ReturnCase[]
+	refundMethods   RefundMethod[]
+	riskProfile     UserRiskProfile?
 	refreshTokens   RefreshToken[]
 	paymentAttempts Payment[]
 	adminActions    AdminActionLog[]
@@ -274,6 +323,8 @@ model Order {
 	postalCode      String       @default("")
 	country         String       @default("")
 	notes           String?
+	deliveryAgentName String?
+	trackingId      String?
 	subtotal        Decimal      @db.Decimal(10, 2)
 	discountAmount  Decimal      @default(0) @db.Decimal(10, 2)
 	finalAmount     Decimal      @default(0) @db.Decimal(10, 2)
@@ -288,6 +339,7 @@ model Order {
 	address         Address?     @relation(fields: [addressId], references: [id], onDelete: SetNull)
 	coupon          Coupon?      @relation(fields: [couponId], references: [id], onDelete: SetNull)
 	items           OrderItem[]
+	returnCases     ReturnCase[]
 	statusHistory   OrderStatusHistory[]
 	payments        Payment[]
 	refunds         Refund[]
@@ -317,6 +369,7 @@ model OrderItem {
 	order          Order           @relation(fields: [orderId], references: [id], onDelete: Cascade)
 	product        Product?        @relation(fields: [productId], references: [id], onDelete: SetNull)
 	variant        ProductVariant? @relation(fields: [variantId], references: [id], onDelete: SetNull)
+	returnItems    ReturnItem[]
 
 	@@index([orderId])
 	@@index([productId])
@@ -353,6 +406,7 @@ model Payment {
 	user            User          @relation(fields: [userId], references: [id], onDelete: Restrict)
 	order           Order         @relation(fields: [orderId], references: [id], onDelete: Restrict)
 	refunds         Refund[]
+	refundTransactions RefundTransaction[]
 
 	@@index([userId, createdAt])
 	@@index([orderId])
@@ -521,6 +575,167 @@ model Refund {
 	@@index([paymentId, initiatedAt])
 	@@index([orderId, initiatedAt])
 	@@index([status])
+}
+
+model ReturnCase {
+	id               String            @id @default(cuid())
+	orderId          String
+	userId           String
+	status           ReturnStatus      @default(REQUESTED)
+	reason           String
+	resolutionType   ResolutionType
+	riskScore        Decimal           @default(0) @db.Decimal(6, 4)
+	riskBucket       ReturnRiskBucket  @default(LOW)
+	isFlagged        Boolean           @default(false)
+	refundableAmountMinor BigInt      @default(0)
+	refundMethodId   String?
+	pickupTrackingId String?
+	selfShipTrackingId String?
+	version          Int               @default(1)
+	createdAt        DateTime          @default(now())
+	updatedAt        DateTime          @updatedAt
+	order            Order             @relation(fields: [orderId], references: [id], onDelete: Restrict)
+	user             User              @relation(fields: [userId], references: [id], onDelete: Restrict)
+	refundMethod     RefundMethod?     @relation(fields: [refundMethodId], references: [id], onDelete: SetNull)
+	items            ReturnItem[]
+	evidence         ReturnEvidence[]
+	refundTransaction RefundTransaction?
+	statusHistory    ReturnStatusHistory[]
+
+	@@index([userId, createdAt])
+	@@index([orderId, createdAt])
+	@@index([status, createdAt])
+	@@index([riskBucket, createdAt])
+	@@map("returns")
+}
+
+model ReturnItem {
+	id          String              @id @default(cuid())
+	returnId    String
+	orderItemId String
+	quantity    Int
+	condition   ReturnItemCondition
+	createdAt   DateTime            @default(now())
+	returnCase  ReturnCase          @relation(fields: [returnId], references: [id], onDelete: Cascade)
+	orderItem   OrderItem           @relation(fields: [orderItemId], references: [id], onDelete: Restrict)
+
+	@@unique([returnId, orderItemId])
+	@@index([orderItemId])
+	@@map("return_items")
+}
+
+model ReturnEvidence {
+	id         String     @id @default(cuid())
+	returnId   String
+	fileUrl    String
+	fileType   String
+	fileSize   Int?
+	uploadedAt DateTime   @default(now())
+	returnCase ReturnCase @relation(fields: [returnId], references: [id], onDelete: Cascade)
+
+	@@index([returnId, uploadedAt])
+	@@map("return_evidence")
+}
+
+model RefundTransaction {
+	id                String           @id @default(cuid())
+	returnId          String           @unique
+	paymentId         String
+	amountMinor       BigInt
+	status            RefundTxStatus   @default(INITIATED)
+	gatewayReferenceId String?
+	idempotencyKey    String           @unique
+	refundMethodType  RefundMethodType
+	refundMethodId    String?
+	attemptCount      Int              @default(0)
+	nextRetryAt       DateTime?
+	errorCode         String?
+	errorMessage      String?
+	createdAt         DateTime         @default(now())
+	updatedAt         DateTime         @updatedAt
+	returnCase        ReturnCase       @relation(fields: [returnId], references: [id], onDelete: Restrict)
+	payment           Payment          @relation(fields: [paymentId], references: [id], onDelete: Restrict)
+	refundMethod      RefundMethod?    @relation(fields: [refundMethodId], references: [id], onDelete: SetNull)
+
+	@@index([paymentId, createdAt])
+	@@index([status, nextRetryAt])
+	@@map("refund_transactions")
+}
+
+model RefundMethod {
+	id             String                 @id @default(cuid())
+	userId         String
+	type           SavedRefundMethodType
+	upiId          String?
+	accountNumber  String?
+	ifscCode       String?
+	isDefault      Boolean                @default(false)
+	isVerified     Boolean                @default(false)
+	createdAt      DateTime               @default(now())
+	updatedAt      DateTime               @updatedAt
+	user           User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+	returnCases    ReturnCase[]
+	refundTransactions RefundTransaction[]
+
+	@@index([userId, createdAt])
+	@@index([userId, isDefault])
+	@@map("refund_methods")
+}
+
+model AuditLog {
+	id          String    @id @default(cuid())
+	entityType  String
+	entityId    String
+	action      String
+	performedBy String
+	metadata    Json?
+	timestamp   DateTime  @default(now())
+
+	@@index([entityType, entityId, timestamp])
+	@@index([performedBy, timestamp])
+	@@map("audit_logs")
+}
+
+model UserRiskProfile {
+	userId          String    @id
+	totalReturns    Int       @default(0)
+	returnRate      Decimal   @default(0) @db.Decimal(6, 4)
+	fraudFlags      Int       @default(0)
+	lastReturnDate  DateTime?
+	updatedAt       DateTime  @updatedAt
+	user            User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+	@@map("user_risk_profile")
+}
+
+model ReturnStatusHistory {
+	id          String       @id @default(cuid())
+	returnId    String
+	fromStatus  ReturnStatus?
+	toStatus    ReturnStatus
+	note        String?
+	actor       String
+	createdAt   DateTime     @default(now())
+	returnCase  ReturnCase   @relation(fields: [returnId], references: [id], onDelete: Cascade)
+
+	@@index([returnId, createdAt])
+	@@map("return_status_history")
+}
+
+model IdempotencyRequest {
+	id          String    @id @default(cuid())
+	key         String
+	actor       String
+	route       String
+	requestHash String
+	response    Json
+	statusCode  Int       @default(200)
+	createdAt   DateTime  @default(now())
+	expiresAt   DateTime
+
+	@@unique([key, actor, route])
+	@@index([expiresAt])
+	@@map("idempotency_requests")
 }
 
 model AdminActionLog {

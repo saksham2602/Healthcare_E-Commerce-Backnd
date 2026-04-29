@@ -2,17 +2,25 @@ import { BadRequestException, Injectable, NotFoundException } from '@nestjs/comm
 import { ConfigService } from '@nestjs/config';
 import {
   CouponType,
+  ResolutionType,
   OrderPaymentStatus,
   OrderStatus,
   OrderStatusUpdatedBy,
   PaymentMethod,
   PaymentStatus,
   Prisma,
+  RefundStatus,
+  ReturnItemCondition,
+  ReturnRiskBucket,
+  ReturnStatus,
+  SavedRefundMethodType,
 } from '@prisma/client';
 import { randomUUID } from 'crypto';
 import { PrismaService } from '../database/prisma.service';
 import { DiscountEngineService } from '../discounts/discount-engine.service';
+import { CancelOrderDto } from './dto/cancel-order.dto';
 import { CreateOrderDto } from './dto/create-order.dto';
+import { RequestReturnDto } from './dto/request-return.dto';
 import {
   canCancelOrder,
   canRequestReturn,
@@ -43,6 +51,30 @@ type ResolvedCartItem = {
   appliedDiscountIds: string[];
 };
 
+type RefundDestinationDetails =
+  | {
+      method: 'UPI';
+      accountHolderName: string;
+      upiId: string;
+    }
+  | {
+      method: 'BANK';
+      accountHolderName: string;
+      bankAccountNumber: string;
+      bankIfsc: string;
+      bankName?: string;
+    };
+
+const ACTIVE_ADMIN_RETURN_STATUSES: ReturnStatus[] = [
+  ReturnStatus.REQUESTED,
+  ReturnStatus.UNDER_REVIEW,
+  ReturnStatus.APPROVED,
+  ReturnStatus.PICKUP_SCHEDULED,
+  ReturnStatus.IN_TRANSIT,
+  ReturnStatus.RECEIVED,
+  ReturnStatus.REFUND_INITIATED,
+];
+
 @Injectable()
 export class OrdersService {
   constructor(
@@ -72,122 +104,9 @@ export class OrdersService {
       throw new NotFoundException('User not found');
     }
 
-    const cart = await this.prisma.cart.findUnique({
-      where: { userId },
-      include: {
-        items: {
-          include: {
-            product: true,
-            variant: true,
-          },
-        },
-      },
-    });
-
-    if (!cart || cart.items.length === 0) {
-      throw new BadRequestException('Cart is empty');
-    }
-
-    const resolvedItems = await this.resolveCartItems(cart);
-
     if (dto.discount && dto.discount > 0) {
       throw new BadRequestException('Manual discount is not allowed. Use couponCode.');
     }
-
-    const subtotal = this.roundMoney(resolvedItems.reduce((sum, item) => sum + item.lineTotal, 0));
-    const shippingFee = this.roundMoney(Math.max(0, dto.shippingFee ?? 0));
-
-    const couponCode = dto.couponCode?.trim().toUpperCase();
-    const coupon = couponCode
-      ? await this.prisma.coupon.findUnique({ where: { code: couponCode } })
-      : null;
-
-    if (couponCode && !coupon) {
-      throw new BadRequestException('Invalid coupon code');
-    }
-    if (coupon && !coupon.isActive) {
-      throw new BadRequestException('Coupon is not active');
-    }
-
-    const now = new Date();
-    if (coupon?.startsAt && coupon.startsAt > now) {
-      throw new BadRequestException('Coupon has not started yet');
-    }
-    if (coupon?.expiresAt && coupon.expiresAt < now) {
-      throw new BadRequestException('Coupon has expired');
-    }
-    if (coupon?.usageLimit && coupon.usedCount >= coupon.usageLimit) {
-      throw new BadRequestException('Coupon usage limit reached');
-    }
-    if (coupon?.minOrderAmount && subtotal < Number(coupon.minOrderAmount)) {
-      throw new BadRequestException(`Minimum order amount is ${Number(coupon.minOrderAmount)}`);
-    }
-
-    const discountAmount = coupon
-      ? this.computeCouponDiscount(
-          coupon.type,
-          Number(coupon.value),
-          subtotal,
-          coupon.maxDiscount ? Number(coupon.maxDiscount) : undefined,
-        )
-      : 0;
-
-    const finalAmount = this.roundMoney(Math.max(0, subtotal - discountAmount + shippingFee));
-
-    let address = dto.addressId
-      ? await this.prisma.address.findFirst({ where: { id: dto.addressId, userId } })
-      : await this.prisma.address.findFirst({
-          where: { userId, isDefault: true },
-          orderBy: { updatedAt: 'desc' },
-        });
-
-    if (!dto.addressId && !address) {
-      address = await this.prisma.address.findFirst({
-        where: { userId },
-        orderBy: [{ isDefault: 'desc' }, { updatedAt: 'desc' }],
-      });
-    }
-
-    if (dto.addressId && !address) {
-      throw new NotFoundException('Address not found');
-    }
-
-    const fullName = this.resolveFirstNonEmpty([dto.fullName, user.fullName]);
-    const addressPhone =
-      (address as (typeof address & { phone?: string | null }) | null)?.phone ?? null;
-    const phone = this.resolveFirstNonEmpty([dto.phone, addressPhone, user.phone]);
-    const addressLine1 = this.resolveFirstNonEmpty([
-      dto.addressLine1,
-      dto.shippingAddress,
-      address?.line1,
-    ]);
-    const addressLine2 = this.resolveNullableValue(dto.addressLine2, address?.line2 ?? null);
-    const city = this.resolveFirstNonEmpty([dto.city, address?.city]);
-    const state = this.resolveFirstNonEmpty([dto.state, address?.state]);
-    const postalCode = this.resolveFirstNonEmpty([dto.postalCode, address?.postalCode]);
-    const country = this.resolveFirstNonEmpty([dto.country, address?.country]);
-
-    const missingFields = [
-      ['fullName', fullName],
-      ['phone', phone],
-      ['addressLine1', addressLine1],
-      ['city', city],
-      ['state', state],
-      ['postalCode', postalCode],
-      ['country', country],
-    ]
-      .filter(([, value]) => !value)
-      .map(([field]) => field as string);
-
-    if (missingFields.length) {
-      throw new BadRequestException(
-        `Missing required address snapshot fields: ${missingFields.join(', ')}`,
-      );
-    }
-
-    const shippingAddress = [addressLine1, addressLine2, city, state, postalCode, country]
-      .filter((part) => Boolean(part))
-      .join(', ');
 
     const paymentMethod = dto.paymentMethod ?? PaymentMethod.COD;
     let createdOrderId = '';
@@ -195,7 +114,123 @@ export class OrdersService {
     try {
       await this.prisma.$transaction(
         async (tx) => {
+          const cart = await tx.cart.findUnique({
+            where: { userId },
+            include: {
+              items: {
+                include: {
+                  product: true,
+                  variant: true,
+                },
+              },
+            },
+          });
+
+          if (!cart || cart.items.length === 0) {
+            throw new BadRequestException('Cart is empty');
+          }
+
+          const resolvedItems = await this.resolveCartItems(cart);
           const transactionNow = new Date();
+
+          const subtotal = this.roundMoney(
+            resolvedItems.reduce((sum, item) => sum + item.lineTotal, 0),
+          );
+          const shippingFee = this.roundMoney(Math.max(0, dto.shippingFee ?? 0));
+
+          const couponCode = dto.couponCode?.trim().toUpperCase();
+          const coupon = couponCode
+            ? await tx.coupon.findUnique({ where: { code: couponCode } })
+            : null;
+
+          if (couponCode && !coupon) {
+            throw new BadRequestException('Invalid coupon code');
+          }
+          if (coupon && !coupon.isActive) {
+            throw new BadRequestException('Coupon is not active');
+          }
+
+          if (coupon?.startsAt && coupon.startsAt > transactionNow) {
+            throw new BadRequestException('Coupon has not started yet');
+          }
+          if (coupon?.expiresAt && coupon.expiresAt < transactionNow) {
+            throw new BadRequestException('Coupon has expired');
+          }
+          if (coupon?.usageLimit && coupon.usedCount >= coupon.usageLimit) {
+            throw new BadRequestException('Coupon usage limit reached');
+          }
+          if (coupon?.minOrderAmount && subtotal < Number(coupon.minOrderAmount)) {
+            throw new BadRequestException(
+              `Minimum order amount is ${Number(coupon.minOrderAmount)}`,
+            );
+          }
+
+          const discountAmount = coupon
+            ? this.computeCouponDiscount(
+                coupon.type,
+                Number(coupon.value),
+                subtotal,
+                coupon.maxDiscount ? Number(coupon.maxDiscount) : undefined,
+              )
+            : 0;
+
+          const finalAmount = this.roundMoney(Math.max(0, subtotal - discountAmount + shippingFee));
+
+          let address = dto.addressId
+            ? await tx.address.findFirst({ where: { id: dto.addressId, userId } })
+            : await tx.address.findFirst({
+                where: { userId, isDefault: true },
+                orderBy: { updatedAt: 'desc' },
+              });
+
+          if (!dto.addressId && !address) {
+            address = await tx.address.findFirst({
+              where: { userId },
+              orderBy: [{ isDefault: 'desc' }, { updatedAt: 'desc' }],
+            });
+          }
+
+          if (dto.addressId && !address) {
+            throw new NotFoundException('Address not found');
+          }
+
+          const fullName = this.resolveFirstNonEmpty([dto.fullName, user.fullName]);
+          const addressPhone =
+            (address as (typeof address & { phone?: string | null }) | null)?.phone ?? null;
+          const phone = this.resolveFirstNonEmpty([dto.phone, addressPhone, user.phone]);
+          const addressLine1 = this.resolveFirstNonEmpty([
+            dto.addressLine1,
+            dto.shippingAddress,
+            address?.line1,
+          ]);
+          const addressLine2 = this.resolveNullableValue(dto.addressLine2, address?.line2 ?? null);
+          const city = this.resolveFirstNonEmpty([dto.city, address?.city]);
+          const state = this.resolveFirstNonEmpty([dto.state, address?.state]);
+          const postalCode = this.resolveFirstNonEmpty([dto.postalCode, address?.postalCode]);
+          const country = this.resolveFirstNonEmpty([dto.country, address?.country]);
+
+          const missingFields = [
+            ['fullName', fullName],
+            ['phone', phone],
+            ['addressLine1', addressLine1],
+            ['city', city],
+            ['state', state],
+            ['postalCode', postalCode],
+            ['country', country],
+          ]
+            .filter(([, value]) => !value)
+            .map(([field]) => field as string);
+
+          if (missingFields.length) {
+            throw new BadRequestException(
+              `Missing required address snapshot fields: ${missingFields.join(', ')}`,
+            );
+          }
+
+          const shippingAddress = [addressLine1, addressLine2, city, state, postalCode, country]
+            .filter((part) => Boolean(part))
+            .join(', ');
+
           const discountIdsToReserve = Array.from(
             new Set(resolvedItems.flatMap((item) => item.appliedDiscountIds)),
           );
@@ -308,7 +343,7 @@ export class OrdersService {
         {
           maxWait: 10_000,
           timeout: 30_000,
-          isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+          isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
         },
       );
     } catch (error) {
@@ -349,6 +384,8 @@ export class OrdersService {
         status: true,
         paymentStatus: true,
         paymentMethod: true,
+        deliveryAgentName: true,
+        trackingId: true,
         subtotal: true,
         discountAmount: true,
         finalAmount: true,
@@ -357,6 +394,12 @@ export class OrdersService {
       },
       orderBy: { createdAt: 'desc' },
     });
+  }
+
+  getRefundPolicy() {
+    return {
+      returnWindowDays: this.resolveReturnWindowDays(),
+    };
   }
 
   async findById(userId: string, orderId: string, isAdmin = false) {
@@ -429,6 +472,419 @@ export class OrdersService {
         timestamp: entry.timestamp,
       })),
     };
+  }
+
+  async cancelByUser(userId: string, orderId: string, dto: CancelOrderDto) {
+    const reason = dto.reason?.trim() || 'Order cancelled by customer';
+
+    return this.prisma.$transaction(
+      async (tx) => {
+        const existing = await tx.order.findFirst({
+          where: this.buildOrderReferenceWhere(orderId, userId),
+          include: {
+            items: true,
+            payments: { orderBy: { createdAt: 'desc' } },
+            refunds: {
+              where: { status: RefundStatus.PROCESSED },
+            },
+          },
+        });
+
+        if (!existing) {
+          throw new NotFoundException('Order not found');
+        }
+
+        if (!canCancelOrder(existing.status)) {
+          throw new BadRequestException('Order can only be cancelled before it is shipped');
+        }
+
+        if (existing.stockCommitted) {
+          await this.releaseOrderStock(tx, existing.items);
+        }
+
+        const refundedByPayment = new Map<string, number>();
+        for (const refund of existing.refunds) {
+          const current = refundedByPayment.get(refund.paymentId) ?? 0;
+          refundedByPayment.set(refund.paymentId, this.roundMoney(current + Number(refund.amount)));
+        }
+
+        const paidPayments = existing.payments.filter(
+          (payment) =>
+            payment.status === PaymentStatus.PAID || payment.status === PaymentStatus.REFUNDED,
+        );
+
+        let refundRequestedAmount = 0;
+        const refundRequestIds: string[] = [];
+
+        for (const payment of paidPayments) {
+          const paidAmount = Number(payment.amount);
+          const alreadyRefundedForPayment = refundedByPayment.get(payment.id) ?? 0;
+          const refundableForPayment = this.roundMoney(
+            Math.max(0, paidAmount - alreadyRefundedForPayment),
+          );
+
+          if (refundableForPayment <= 0) {
+            continue;
+          }
+
+          const createdRefund = await tx.refund.create({
+            data: {
+              paymentId: payment.id,
+              orderId: existing.id,
+              amount: new Prisma.Decimal(refundableForPayment),
+              reason,
+              status: RefundStatus.REQUESTED,
+              initiatedBy: userId,
+              metadata: {
+                source: 'user-cancel',
+                orderRef: orderId,
+                paymentProvider: payment.provider,
+                paymentRef: payment.providerRef,
+                autoCreated: true,
+              },
+            },
+            select: { id: true },
+          });
+
+          refundRequestIds.push(createdRefund.id);
+          refundRequestedAmount = this.roundMoney(refundRequestedAmount + refundableForPayment);
+        }
+
+        const totalPaidAmount = this.roundMoney(
+          paidPayments.reduce((sum, payment) => sum + Number(payment.amount), 0),
+        );
+        const alreadyRefundedAmount = this.roundMoney(
+          existing.refunds.reduce((sum, refund) => sum + Number(refund.amount), 0),
+        );
+
+        const paymentNote =
+          refundRequestedAmount > 0
+            ? `Payment captured. Refund request initiated for ${refundRequestedAmount}.`
+            : totalPaidAmount > 0
+              ? 'Payment already refunded previously. No additional refund required.'
+              : existing.paymentStatus === OrderPaymentStatus.PAID
+                ? 'Order is marked as paid but no captured payment record was found. Manual review may be needed.'
+                : 'No captured payment found. No refund required.';
+
+        const timeline = this.pushTimeline(existing.timeline, {
+          status: OrderStatus.CANCELLED,
+          at: new Date().toISOString(),
+          note: `${reason}. ${paymentNote}`,
+          actor: 'user',
+          actorId: userId,
+        });
+
+        const updated = await tx.order.update({
+          where: { id: existing.id },
+          data: {
+            status: OrderStatus.CANCELLED,
+            stockCommitted: false,
+            timeline,
+          },
+        });
+
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId: existing.id,
+            status: OrderStatus.CANCELLED,
+            updatedBy: OrderStatusUpdatedBy.USER,
+            updatedById: userId,
+            note: reason,
+          },
+        });
+
+        return {
+          ...updated,
+          paymentReview: {
+            totalPaidAmount,
+            alreadyRefundedAmount,
+            refundRequestedAmount,
+            refundRequestIds,
+            refundRequired: refundRequestedAmount > 0,
+            note: paymentNote,
+          },
+        };
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      },
+    );
+  }
+
+  async requestReturnByUser(userId: string, orderId: string, dto: RequestReturnDto) {
+    const policy = await this.prisma.returnPolicy.findUnique({ where: { id: 'default' } });
+    const returnsEnabled = policy?.returnsEnabled ?? true;
+    const returnWindowDays = policy?.returnWindowDays ?? this.resolveReturnWindowDays();
+
+    if (!returnsEnabled) {
+      throw new BadRequestException('Returns are currently disabled. Please contact support.');
+    }
+
+    const reason = dto.reason?.trim() || 'Return/refund requested by customer';
+    const refundDestination = await this.resolveRefundDestination(userId, dto);
+
+    const orderForItems = await this.prisma.order.findFirst({
+      where: this.buildOrderReferenceWhere(orderId, userId),
+      select: {
+        id: true,
+        userId: true,
+        items: {
+          select: {
+            id: true,
+            quantity: true,
+          },
+        },
+      },
+    });
+
+    if (!orderForItems) {
+      throw new NotFoundException('Order not found');
+    }
+
+    const result = await this.prisma.$transaction(
+      async (tx) => {
+        const existing = await tx.order.findFirst({
+          where: this.buildOrderReferenceWhere(orderId, userId),
+          include: {
+            items: {
+              select: {
+                id: true,
+                quantity: true,
+              },
+            },
+            payments: { orderBy: { createdAt: 'desc' } },
+            refunds: {
+              where: {
+                status: {
+                  in: [RefundStatus.REQUESTED, RefundStatus.PROCESSED],
+                },
+              },
+            },
+            statusHistory: {
+              where: { status: OrderStatus.DELIVERED },
+              orderBy: { timestamp: 'desc' },
+              take: 1,
+            },
+          },
+        });
+
+        if (!existing) {
+          throw new NotFoundException('Order not found');
+        }
+
+        if (!canRequestReturn(existing.status)) {
+          throw new BadRequestException('Return/refund can only be requested after order is delivered');
+        }
+
+        const deliveredAt = this.resolveDeliveredTimestamp(
+          existing.statusHistory?.[0]?.timestamp,
+          existing.timeline,
+          existing.updatedAt,
+        );
+        const deadlineAt = new Date(
+          deliveredAt.getTime() + returnWindowDays * 24 * 60 * 60 * 1000,
+        );
+
+        if (Date.now() > deadlineAt.getTime()) {
+          throw new BadRequestException(
+            `Return/refund window closed. Requests are allowed within ${returnWindowDays} days of delivery.`,
+          );
+        }
+
+        const reservedByPayment = new Map<string, number>();
+        for (const refund of existing.refunds) {
+          const current = reservedByPayment.get(refund.paymentId) ?? 0;
+          reservedByPayment.set(
+            refund.paymentId,
+            this.roundMoney(current + Number(refund.amount)),
+          );
+        }
+
+        const paidPayments = existing.payments.filter(
+          (payment) =>
+            payment.status === PaymentStatus.PAID || payment.status === PaymentStatus.REFUNDED,
+        );
+
+        const refundableCandidateAmount = this.roundMoney(
+          paidPayments.reduce((sum, payment) => {
+            const paidAmount = Number(payment.amount);
+            const alreadyReserved = reservedByPayment.get(payment.id) ?? 0;
+            return sum + Math.max(0, paidAmount - alreadyReserved);
+          }, 0),
+        );
+
+        if (refundableCandidateAmount > 0 && !refundDestination) {
+          throw new BadRequestException(
+            'Refund payment details are required for return/refund requests with refundable amount',
+          );
+        }
+
+        let refundRequestedAmount = 0;
+        const refundRequestIds: string[] = [];
+
+        for (const payment of paidPayments) {
+          const paidAmount = Number(payment.amount);
+          const alreadyReserved = reservedByPayment.get(payment.id) ?? 0;
+          const refundableAmount = this.roundMoney(Math.max(0, paidAmount - alreadyReserved));
+
+          if (refundableAmount <= 0) {
+            continue;
+          }
+
+          const createdRefund = await tx.refund.create({
+            data: {
+              paymentId: payment.id,
+              orderId: existing.id,
+              amount: new Prisma.Decimal(refundableAmount),
+              reason,
+              status: RefundStatus.REQUESTED,
+              initiatedBy: userId,
+              metadata: {
+                source: 'user-return',
+                orderRef: orderId,
+                paymentProvider: payment.provider,
+                paymentRef: payment.providerRef,
+                autoCreated: true,
+                refundDestination,
+              },
+            },
+            select: { id: true },
+          });
+
+          refundRequestIds.push(createdRefund.id);
+          refundRequestedAmount = this.roundMoney(refundRequestedAmount + refundableAmount);
+        }
+
+        const totalPaidAmount = this.roundMoney(
+          paidPayments.reduce((sum, payment) => sum + Number(payment.amount), 0),
+        );
+        const alreadyRefundedOrRequestedAmount = this.roundMoney(
+          existing.refunds.reduce((sum, refund) => sum + Number(refund.amount), 0),
+        );
+
+        const paymentNote =
+          refundRequestedAmount > 0
+            ? `Refund request initiated for ${refundRequestedAmount}.`
+            : totalPaidAmount > 0
+              ? 'Refund already requested or processed for captured payment. No additional refund request was created.'
+              : 'No captured payment found. Return request created without refund amount.';
+
+        const timeline = this.pushTimeline(existing.timeline, {
+          status: OrderStatus.RETURN_REQUESTED,
+          at: new Date().toISOString(),
+          note: `${reason}. ${paymentNote}`,
+          actor: 'user',
+          actorId: userId,
+        });
+
+        const updated = await tx.order.update({
+          where: { id: existing.id },
+          data: {
+            status: OrderStatus.RETURN_REQUESTED,
+            timeline,
+          },
+        });
+
+        await tx.orderStatusHistory.create({
+          data: {
+            orderId: existing.id,
+            status: OrderStatus.RETURN_REQUESTED,
+            updatedBy: OrderStatusUpdatedBy.USER,
+            updatedById: userId,
+            note: reason,
+          },
+        });
+
+        return {
+          ...updated,
+          returnPolicy: {
+            returnWindowDays,
+            deliveredAt,
+            deadlineAt,
+          },
+          paymentReview: {
+            totalPaidAmount,
+            alreadyRefundedOrRequestedAmount,
+            refundRequestedAmount,
+            refundRequestIds,
+            refundRequired: refundRequestedAmount > 0,
+            note: paymentNote,
+            refundDestination: this.summarizeRefundDestination(refundDestination),
+          },
+        };
+      },
+      {
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
+      },
+    );
+
+    await this.ensureAdminReturnCaseForLegacyUserReturn({
+      orderId: result.id,
+      userId: orderForItems.userId,
+      reason,
+      refundRequestedAmount: result.paymentReview.refundRequestedAmount,
+      items: orderForItems.items,
+      refundDestination,
+    });
+
+    // Save payment details if requested and policy allows
+    if (dto.savePaymentDetails && (policy?.savePaymentDetails ?? true) && refundDestination) {
+      try {
+        const type = refundDestination.method === 'UPI' ? SavedRefundMethodType.UPI : SavedRefundMethodType.BANK;
+        
+        await this.prisma.$transaction(async (tx) => {
+          // Reset existing default if we are making this one default
+          await tx.refundMethod.updateMany({
+            where: { userId, isDefault: true },
+            data: { isDefault: false },
+          });
+
+          const isUpi = refundDestination.method === 'UPI';
+          const where = isUpi
+            ? {
+                userId_type_upiId: {
+                  userId,
+                  type,
+                  upiId: refundDestination.upiId,
+                },
+              }
+            : {
+                userId_type_accountNumber: {
+                  userId,
+                  type,
+                  accountNumber: refundDestination.accountNumber,
+                },
+              };
+
+          await tx.refundMethod.upsert({
+            where,
+            update: {
+              isDefault: true,
+              accountHolderName: refundDestination.accountHolderName,
+              ifscCode: !isUpi ? refundDestination.ifsc : undefined,
+              bankName: !isUpi ? refundDestination.bankName : undefined,
+              isVerified: true, // Mark as verified for user-submitted details
+            },
+            create: {
+              userId,
+              type,
+              isDefault: true,
+              accountHolderName: refundDestination.accountHolderName,
+              upiId: isUpi ? refundDestination.upiId : undefined,
+              accountNumber: !isUpi ? refundDestination.accountNumber : undefined,
+              ifscCode: !isUpi ? refundDestination.ifsc : undefined,
+              bankName: !isUpi ? refundDestination.bankName : undefined,
+              isVerified: true,
+            },
+          });
+        });
+      } catch (err) {
+        // Log error but don't fail the return request
+        console.error('Failed to auto-save refund method:', err);
+      }
+    }
+
+    return result;
   }
 
   async updateStatus(orderId: string, status: OrderStatus) {
@@ -532,7 +988,7 @@ export class OrdersService {
         return updated;
       },
       {
-        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
       },
     );
   }
@@ -685,8 +1141,285 @@ export class OrdersService {
     return fallbackValue ?? null;
   }
 
+  private async resolveRefundDestination(
+    userId: string,
+    dto: RequestReturnDto,
+  ): Promise<RefundDestinationDetails | null> {
+    if (dto.refundMethodId) {
+      const saved = await this.prisma.refundMethod.findFirst({
+        where: { id: dto.refundMethodId, userId },
+      });
+      if (!saved) {
+        throw new NotFoundException('Saved refund method not found');
+      }
+      return {
+        method: saved.type === SavedRefundMethodType.UPI ? 'UPI' : 'BANK',
+        accountHolderName: saved.accountHolderName || '',
+        upiId: saved.upiId || undefined,
+        accountNumber: saved.accountNumber || undefined,
+        ifsc: saved.ifscCode || undefined,
+        bankName: saved.bankName || undefined,
+      };
+    }
+
+    const method = String(dto.refundMethod ?? '')
+      .trim()
+      .toUpperCase();
+    const accountHolderName = this.resolveFirstNonEmpty([dto.refundAccountHolderName]);
+    const refundUpiId = this.resolveFirstNonEmpty([dto.refundUpiId]);
+    const refundBankAccountNumber = this.resolveFirstNonEmpty([dto.refundBankAccountNumber]);
+    const refundBankIfsc = this.resolveFirstNonEmpty([dto.refundBankIfsc]);
+    const refundBankName = this.resolveFirstNonEmpty([dto.refundBankName]);
+
+    if (
+      !method &&
+      !accountHolderName &&
+      !refundUpiId &&
+      !refundBankAccountNumber &&
+      !refundBankIfsc &&
+      !refundBankName
+    ) {
+      return null;
+    }
+
+    if (method !== 'UPI' && method !== 'BANK') {
+      throw new BadRequestException('refundMethod must be either UPI or BANK');
+    }
+
+    if (!accountHolderName) {
+      throw new BadRequestException('refundAccountHolderName is required for refund details');
+    }
+
+    if (method === 'UPI') {
+      if (!refundUpiId) {
+        throw new BadRequestException('refundUpiId is required when refundMethod is UPI');
+      }
+
+      if (!/^[\w.-]{2,}@[A-Za-z]{2,}$/.test(refundUpiId)) {
+        throw new BadRequestException('refundUpiId format is invalid');
+      }
+
+      return {
+        method: 'UPI',
+        accountHolderName,
+        upiId: refundUpiId.toLowerCase(),
+      };
+    }
+
+    if (!refundBankAccountNumber) {
+      throw new BadRequestException(
+        'refundBankAccountNumber is required when refundMethod is BANK',
+      );
+    }
+
+    if (!refundBankIfsc) {
+      throw new BadRequestException('refundBankIfsc is required when refundMethod is BANK');
+    }
+
+    const normalizedIfsc = refundBankIfsc.toUpperCase();
+    if (!/^[A-Z]{4}0[A-Z0-9]{6}$/.test(normalizedIfsc)) {
+      throw new BadRequestException('refundBankIfsc format is invalid');
+    }
+
+    return {
+      method: 'BANK',
+      accountHolderName,
+      bankAccountNumber: refundBankAccountNumber.replace(/\s+/g, ''),
+      bankIfsc: normalizedIfsc,
+      ...(refundBankName ? { bankName: refundBankName } : {}),
+    };
+  }
+
+  private summarizeRefundDestination(details: RefundDestinationDetails | null) {
+    if (!details) {
+      return undefined;
+    }
+
+    if (details.method === 'UPI') {
+      const [username, domain = ''] = details.upiId.split('@');
+      const maskedUsername =
+        username.length <= 2
+          ? `${username.slice(0, 1)}*`
+          : `${username.slice(0, 2)}***`;
+
+      return {
+        method: details.method,
+        accountHolderName: details.accountHolderName,
+        upiId: `${maskedUsername}@${domain}`,
+      };
+    }
+
+    const account = details.bankAccountNumber;
+    const maskedAccount =
+      account.length <= 4
+        ? '*'.repeat(account.length)
+        : `${'*'.repeat(account.length - 4)}${account.slice(-4)}`;
+
+    return {
+      method: details.method,
+      accountHolderName: details.accountHolderName,
+      bankAccountNumber: maskedAccount,
+      bankIfsc: details.bankIfsc,
+      bankName: details.bankName,
+    };
+  }
+
   private roundMoney(value: number) {
     return Math.round((value + Number.EPSILON) * 100) / 100;
+  }
+
+  private resolveReturnWindowDays() {
+    const configured = Number(this.config.get<string>('ORDER_RETURN_WINDOW_DAYS', '7'));
+    if (!Number.isFinite(configured)) {
+      return 7;
+    }
+
+    return Math.min(30, Math.max(1, Math.floor(configured)));
+  }
+
+  private resolveDeliveredTimestamp(
+    deliveredTimestamp: Date | null | undefined,
+    timeline: Prisma.JsonValue,
+    fallbackTimestamp: Date,
+  ) {
+    if (deliveredTimestamp instanceof Date && !Number.isNaN(deliveredTimestamp.getTime())) {
+      return deliveredTimestamp;
+    }
+
+    if (Array.isArray(timeline)) {
+      for (let index = timeline.length - 1; index >= 0; index -= 1) {
+        const row = timeline[index];
+        if (!row || typeof row !== 'object' || Array.isArray(row)) {
+          continue;
+        }
+
+        const entry = row as Record<string, unknown>;
+        const status = String(entry.status ?? '').trim().toUpperCase();
+        if (status !== OrderStatus.DELIVERED) {
+          continue;
+        }
+
+        const rawTimestamp = entry.timestamp ?? entry.at;
+        if (typeof rawTimestamp !== 'string') {
+          continue;
+        }
+
+        const parsed = new Date(rawTimestamp);
+        if (!Number.isNaN(parsed.getTime())) {
+          return parsed;
+        }
+      }
+    }
+
+    return fallbackTimestamp;
+  }
+
+  private async ensureAdminReturnCaseForLegacyUserReturn(
+    input: {
+      orderId: string;
+      userId: string;
+      reason: string;
+      refundRequestedAmount: number;
+      items: Array<{ id: string; quantity: number }>;
+      refundDestination: RefundDestinationDetails | null;
+    },
+  ) {
+    const activeReturnCase = await this.prisma.returnCase.findFirst({
+      where: {
+        orderId: input.orderId,
+        userId: input.userId,
+        status: {
+          in: ACTIVE_ADMIN_RETURN_STATUSES,
+        },
+      },
+      select: {
+        id: true,
+      },
+    });
+
+    if (activeReturnCase) {
+      return;
+    }
+
+    const refundableAmountMinor = BigInt(
+      Math.max(0, Math.round(this.roundMoney(input.refundRequestedAmount) * 100)),
+    );
+
+    // Create or find refund method
+    let refundMethodId: string | null = null;
+    if (input.refundDestination) {
+      const refundMethodData = {
+        userId: input.userId,
+        type: input.refundDestination.method === 'UPI' ? SavedRefundMethodType.UPI : SavedRefundMethodType.BANK,
+        upiId: input.refundDestination.method === 'UPI' ? input.refundDestination.upiId : null,
+        accountNumber:
+          input.refundDestination.method === 'BANK' ? input.refundDestination.bankAccountNumber : null,
+        ifscCode: input.refundDestination.method === 'BANK' ? input.refundDestination.bankIfsc : null,
+        isDefault: false,
+        isVerified: false,
+      };
+
+      // Check if similar refund method exists
+      const existingRefundMethod = await this.prisma.refundMethod.findFirst({
+        where: {
+          userId: input.userId,
+          type: refundMethodData.type,
+          upiId: refundMethodData.upiId,
+          accountNumber: refundMethodData.accountNumber,
+          ifscCode: refundMethodData.ifscCode,
+        },
+        select: { id: true },
+      });
+
+      if (existingRefundMethod) {
+        refundMethodId = existingRefundMethod.id;
+      } else {
+        const createdRefundMethod = await this.prisma.refundMethod.create({
+          data: refundMethodData,
+          select: { id: true },
+        });
+        refundMethodId = createdRefundMethod.id;
+      }
+    }
+
+    const createdReturnCase = await this.prisma.returnCase.create({
+      data: {
+        orderId: input.orderId,
+        userId: input.userId,
+        status: ReturnStatus.UNDER_REVIEW,
+        reason: input.reason,
+        resolutionType: ResolutionType.REFUND,
+        riskScore: new Prisma.Decimal('0.2000'),
+        riskBucket: ReturnRiskBucket.LOW,
+        isFlagged: false,
+        refundableAmountMinor,
+        refundMethodId,
+      },
+      select: {
+        id: true,
+      },
+    });
+
+    if (input.items.length > 0) {
+      await this.prisma.returnItem.createMany({
+        data: input.items.map((item) => ({
+          returnId: createdReturnCase.id,
+          orderItemId: item.id,
+          quantity: item.quantity,
+          condition: ReturnItemCondition.UNUSED,
+        })),
+      });
+    }
+
+    await this.prisma.returnStatusHistory.create({
+      data: {
+        returnId: createdReturnCase.id,
+        fromStatus: null,
+        toStatus: ReturnStatus.UNDER_REVIEW,
+        note: 'Created from legacy order return endpoint',
+        actor: `USER:${input.userId}`,
+      },
+    });
   }
 
   private async resolveCartItems(cart: CartWithItems): Promise<ResolvedCartItem[]> {

@@ -4,6 +4,7 @@ import { JwtService } from '@nestjs/jwt';
 import * as bcrypt from 'bcrypt';
 import { Role } from '../common/constants/roles.enum';
 import { JwtPayload } from '../common/types/jwt-payload.type';
+import { getRequiredSecret } from '../common/security/secret-resolver';
 import { PrismaService } from '../database/prisma.service';
 import { AdminAuditService } from './admin-audit.service';
 
@@ -38,8 +39,10 @@ export class AdminAuthService {
     };
 
     const accessToken = await this.jwtService.signAsync(payload, {
-      secret: this.config.get('ADMIN_JWT_ACCESS_SECRET') || this.config.get('JWT_ACCESS_SECRET', 'change-me-access'),
-      expiresIn: this.config.get('ADMIN_JWT_ACCESS_EXPIRES_IN', '30m'),
+      secret: getRequiredSecret(this.config, 'ADMIN_JWT_ACCESS_SECRET', {
+        fallbackKeys: ['JWT_ACCESS_SECRET'],
+      }),
+      expiresIn: this.config.get('ADMIN_JWT_ACCESS_EXPIRES_IN', '7d'),
     });
 
     await this.audit.log({

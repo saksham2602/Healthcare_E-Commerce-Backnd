@@ -2,18 +2,13 @@ import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { PassportStrategy } from '@nestjs/passport';
 import { ExtractJwt, Strategy } from 'passport-jwt';
+import { getRequiredSecret } from '../../common/security/secret-resolver';
 import { JwtPayload } from '../../common/types/jwt-payload.type';
 
 @Injectable()
 export class RefreshTokenStrategy extends PassportStrategy(Strategy, 'jwt-refresh') {
   constructor(config: ConfigService) {
-    const secret =
-      config.get<string>('JWT_REFRESH_SECRET') ||
-      (config.get<string>('NODE_ENV') === 'production'
-        ? (() => {
-            throw new Error('JWT_REFRESH_SECRET must be configured in production');
-          })()
-        : 'change-me-refresh');
+    const secret = getRequiredSecret(config, 'JWT_REFRESH_SECRET');
 
     super({
       jwtFromRequest: ExtractJwt.fromExtractors([

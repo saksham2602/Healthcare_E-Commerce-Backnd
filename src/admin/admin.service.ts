@@ -696,6 +696,8 @@ export class AdminService {
           status: true,
           paymentStatus: true,
           paymentMethod: true,
+          deliveryAgentName: true,
+          trackingId: true,
           subtotal: true,
           discountAmount: true,
           finalAmount: true,
@@ -785,6 +787,9 @@ export class AdminService {
 
   async updateOrderStatus(adminId: string, orderId: string, dto: AdminOrderStatusDto) {
     const nextStatus = dto.newStatus ?? dto.status;
+    const normalizedDeliveryAgentName = this.normalizeOptionalText(dto.deliveryAgentName);
+    const normalizedTrackingId = this.normalizeOptionalText(dto.trackingId);
+
     if (!nextStatus) {
       throw new BadRequestException('newStatus is required');
     }
@@ -832,6 +837,31 @@ export class AdminService {
           status: nextStatus,
           timeline,
         };
+
+        if (normalizedDeliveryAgentName !== undefined) {
+          data.deliveryAgentName = normalizedDeliveryAgentName;
+        }
+
+        if (normalizedTrackingId !== undefined) {
+          data.trackingId = normalizedTrackingId;
+        }
+
+        if (
+          nextStatus === OrderStatus.SHIPPED ||
+          nextStatus === OrderStatus.OUT_FOR_DELIVERY ||
+          nextStatus === OrderStatus.DELIVERED
+        ) {
+          const effectiveTrackingId =
+            normalizedTrackingId !== undefined ? normalizedTrackingId : existing.trackingId;
+
+          if (!effectiveTrackingId) {
+            throw new BadRequestException(
+              'Tracking ID is required when order moves to shipped/out-for-delivery/delivered',
+            );
+          }
+
+          data.trackingId = effectiveTrackingId;
+        }
 
         if (nextStatus === OrderStatus.ACCEPTED && !existing.stockCommitted) {
           await this.commitOrderStock(tx, existing.items);
@@ -889,7 +919,7 @@ export class AdminService {
         return order;
       },
       {
-        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
       },
     );
 
@@ -898,7 +928,13 @@ export class AdminService {
       action: 'UPDATE_STATUS',
       entity: 'ORDER',
       entityId: updated.id,
-      metadata: { status: nextStatus, note: dto.note ?? null, orderRef: orderId },
+      metadata: {
+        status: nextStatus,
+        note: dto.note ?? null,
+        orderRef: orderId,
+        deliveryAgentName: normalizedDeliveryAgentName ?? null,
+        trackingId: normalizedTrackingId ?? null,
+      },
     });
 
     return updated;
@@ -984,7 +1020,7 @@ export class AdminService {
         return updated;
       },
       {
-        isolationLevel: Prisma.TransactionIsolationLevel.Serializable,
+        isolationLevel: Prisma.TransactionIsolationLevel.ReadCommitted,
       },
     );
 
@@ -2552,6 +2588,15 @@ export class AdminService {
           .filter(Boolean),
       ),
     );
+  }
+
+  private normalizeOptionalText(value?: string | null) {
+    if (value === undefined) {
+      return undefined;
+    }
+
+    const trimmed = String(value ?? '').trim();
+    return trimmed.length ? trimmed : null;
   }
 
   private normalizeBenefits(values: string[] | undefined) {

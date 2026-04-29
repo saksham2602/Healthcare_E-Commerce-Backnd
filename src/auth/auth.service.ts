@@ -6,6 +6,7 @@ import * as bcrypt from 'bcrypt';
 import { PrismaService } from '../database/prisma.service';
 import { RegisterDto } from './dto/register.dto';
 import { JwtPayload } from '../common/types/jwt-payload.type';
+import { getRequiredSecret } from '../common/security/secret-resolver';
 
 @Injectable()
 export class AuthService {
@@ -97,8 +98,8 @@ export class AuthService {
     userAgent?: string,
     ipAddress?: string,
   ) {
-    const accessSecret = this.getJwtSecret('JWT_ACCESS_SECRET', 'change-me-access');
-    const refreshSecret = this.getJwtSecret('JWT_REFRESH_SECRET', 'change-me-refresh');
+    const accessSecret = this.getJwtSecret('JWT_ACCESS_SECRET');
+    const refreshSecret = this.getJwtSecret('JWT_REFRESH_SECRET');
 
     const normalizedRole = role as Role;
     const accessPayload: JwtPayload = { sub: userId, email, role: normalizedRole, tokenType: 'access' };
@@ -106,12 +107,12 @@ export class AuthService {
 
     const accessToken = await this.jwtService.signAsync(accessPayload, {
       secret: accessSecret,
-      expiresIn: this.config.get('JWT_ACCESS_EXPIRES_IN', '1h'),
+      expiresIn: this.config.get('JWT_ACCESS_EXPIRES_IN', '7d'),
     });
 
     const refreshToken = await this.jwtService.signAsync(refreshPayload, {
       secret: refreshSecret,
-      expiresIn: this.config.get('JWT_REFRESH_EXPIRES_IN', '30d'),
+      expiresIn: this.config.get('JWT_REFRESH_EXPIRES_IN', '7d'),
     });
 
     const refreshHash = await bcrypt.hash(refreshToken, 10);
@@ -133,7 +134,7 @@ export class AuthService {
   private async verifyRefreshToken(refreshToken: string): Promise<JwtPayload> {
     try {
       const payload = await this.jwtService.verifyAsync<JwtPayload>(refreshToken, {
-        secret: this.getJwtSecret('JWT_REFRESH_SECRET', 'change-me-refresh'),
+        secret: this.getJwtSecret('JWT_REFRESH_SECRET'),
       });
 
       if (!payload?.sub || payload.tokenType !== 'refresh') {
@@ -147,10 +148,10 @@ export class AuthService {
   }
 
   private resolveRefreshTtlMs() {
-    const configured = this.config.get<string>('JWT_REFRESH_EXPIRES_IN', '30d');
+    const configured = this.config.get<string>('JWT_REFRESH_EXPIRES_IN', '7d');
     const parsed = this.parseDurationToMs(configured);
     if (!parsed || parsed <= 0) {
-      return 30 * 24 * 60 * 60 * 1000;
+      return 7 * 24 * 60 * 60 * 1000;
     }
 
     return parsed;
@@ -184,18 +185,8 @@ export class AuthService {
     return quantity * unitFactor[unit];
   }
 
-  private getJwtSecret(key: string, fallback: string) {
-    const configured = this.config.get<string>(key)?.trim();
-    if (configured) {
-      return configured;
-    }
-
-    const isProduction = this.config.get<string>('NODE_ENV') === 'production';
-    if (isProduction) {
-      throw new Error(`${key} must be configured in production`);
-    }
-
-    return fallback;
+  private getJwtSecret(key: string) {
+    return getRequiredSecret(this.config, key);
   }
 
   private normalizeEmail(email: string) {

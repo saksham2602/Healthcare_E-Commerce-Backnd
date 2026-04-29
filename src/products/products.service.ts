@@ -120,7 +120,7 @@ export class ProductsService {
     const normalizedCondition = this.normalizeHealthTag(query.condition);
     const normalizedSymptom = this.normalizeHealthTag(query.symptom);
     const normalizedSearchTag = this.normalizeHealthTag(query.search);
-    const categoryFilter = query.category ?? query.productType;
+    const categoryFilter = (query.category ?? query.productType)?.trim();
 
     const variantWhere: Prisma.ProductVariantWhereInput = {
       isActive: true,
@@ -133,7 +133,25 @@ export class ProductsService {
     const whereClauses: Prisma.ProductWhereInput[] = [{ isPublished: true }];
 
     if (categoryFilter) {
-      whereClauses.push({ category: categoryFilter });
+      const byName = categoryFilter;
+      const bySlugAsName = categoryFilter.replace(/-/g, ' ');
+      const categoryCandidates = Array.from(new Set([byName, bySlugAsName]));
+
+      whereClauses.push({
+        OR: [
+          ...categoryCandidates.map((candidate) => ({
+            category: {
+              equals: candidate,
+              mode: Prisma.QueryMode.insensitive,
+            },
+          })),
+          {
+            categoryRef: {
+              slug: categoryFilter.toLowerCase(),
+            },
+          },
+        ],
+      });
     }
     if (normalizedCondition) {
       whereClauses.push({ conditions: { has: normalizedCondition } });
